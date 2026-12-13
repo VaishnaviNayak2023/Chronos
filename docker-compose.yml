@@ -1,0 +1,51 @@
+# CHRONOS — local development stack.
+# The TimescaleDB image below mirrors the Tiger Cloud engine used in
+# production (see DATABASE_URL in .env.example). For the hackathon demo
+# against real Tiger Cloud, simply point DATABASE_URL at your Tiger service
+# and ignore the local `db` service.
+services:
+  db:
+    image: timescale/timescaledb:latest-pg16
+    container_name: chronos-timescale
+    environment:
+      POSTGRES_USER: chronos
+      POSTGRES_PASSWORD: chronos_dev_only
+      POSTGRES_DB: chronos
+    ports:
+      - "5432:5432"
+    volumes:
+      - chronos_pgdata:/var/lib/postgresql/data
+      - ./database/migrations:/migrations:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chronos -d chronos"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build: ./backend
+    container_name: chronos-backend
+    environment:
+      DATABASE_URL: postgresql://chronos:chronos_dev_only@db:5432/chronos
+      TIGER_MCP_ENABLED: "false"
+      SIM_DAYS: "30"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./database:/app/database:ro
+
+  web:
+    build: ./apps/web
+    container_name: chronos-web
+    environment:
+      NEXT_PUBLIC_API_BASE: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  chronos_pgdata:

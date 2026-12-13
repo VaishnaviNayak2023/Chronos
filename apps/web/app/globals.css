@@ -1,0 +1,22 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --background: #05070d;
+  --foreground: #dbe4f3;
+  --muted: #8a97ad;
+  --card: #0b0f1a;
+  --border: #1e2638;
+  --cyan: #22d3ee;
+  --violet: #8b5cf6;
+}
+html, body { background: #05070d; color: #dbe4f3; }
+body { font-family: Inter, system-ui, sans-serif; }
+::selection { background: rgba(34,211,238,.35); }
+.scroll-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+.scroll-thin::-webkit-scrollbar-thumb { background: #26314a; border-radius: 3px; }
+.maplibregl-ctrl-attrib { background: rgba(5,7,13,.7) !important; color: #5b6a84 !important; font-size: 10px; }
+.maplibregl-ctrl-attrib a { color: #5b6a84 !important; }
+input[type="range"] { accent-color: #22d3ee; }
+.recharts-cartesian-axis-tick text { fill: #7c8aa5; font-size: 11px; }

@@ -1,0 +1,338 @@
+"""CHRONOS backend — FastAPI application.
+
+Serves the digital-twin APIs used by the Next.js frontend. All dashboard
+values derive from the data layer in database/store.py (Tiger Cloud via
+DATABASE_URL when configured, otherwise the clearly-labelled local
+simulation fallback). Live ticks are broadcast over /ws/live.
+"""
+from __future__ import annotations
+import asyncio, json, logging, os
+from datetime import datetime, timedelta, timezone
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Body
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
+
+from database.store import get_store, store_error, RANGES
+from simulation.city import NBR, ROAD, ROADS, RIVER, LAKE, TRANSIT_ROUTES
+from simulation.scenarios import run_scenario, SCENARIO_TYPES
+from agents.agent import investigate, SUGGESTED_QUESTIONS
+from agents.mcp_client import get_mcp_client
+from services.reports import build_report, pdf_bytes
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+log = logging.getLogger("chronos")
+
+app = FastAPI(title="CHRONOS API", version="1.0.0",
+              description="AI-powered smart-city digital twin backend (Tiger Cloud / TimescaleDB).")
+_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=_origins or ["*"], allow_credentials=True,
+                   allow_methods=["*"], allow_headers=["*"])
+
+store = get_store()
+_ws_clients: set[WebSocket] = set()
+_live_enabled = True
+_live_interval = 8.0
+
+# ---------------------------------------------------------------- helpers
+def _hours(range_key: str) -> float:
+    return RANGES.get(range_key, 24)
+
+def _at(iso: str | None):
+    if not iso:
+        return None
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def _jsonable(obj):
+    return json.loads(json.dumps(obj, default=str))
+
+@app.exception_handler(Exception)
+async def unhandled(request, exc):
+    log.exception("unhandled error on %s", request.url.path)
+    return JSONResponse(status_code=500, content={"detail": f"Internal error: {exc.__class__.__name__}: {exc}"})
+
+# ---------------------------------------------------------------- status
+@app.get("/api/health")
+def health():
+    return {"ok": True, "mode": store.mode, "sim_time": store.now.isoformat()}
+
+@app.get("/api/status")
+def status():
+    mcp = get_mcp_client()
+    st = mcp.status()
+    return {
+        "mode": store.mode,
+        "tiger_connected": store.mode == "tiger-cloud-postgres",
+        "tiger_error": store_error(),
+        "database_url_configured": bool(os.environ.get("DATABASE_URL", "").strip()),
+        "mcp": st,
+        "sim_time": store.now.isoformat(),
+        "dataset": {"start": store.start.isoformat(), "end": store.now.isoformat(),
+                    "rows": store.counts(), "total_rows": sum(store.counts().values())},
+        "profile": store.profile, "crisis_active": store.crisis_active,
+        "crisis_neighborhoods": sorted(store.crisis_neighborhoods),
+        "live_ingestion": _live_enabled,
+        "sensors_total": len(store.sensors),
+        "sensors_active": sum(1 for s in store.sensors if s["status"] == "active"),
+    }
+
+@app.get("/api/city/geography")
+def geography():
+    return {
+        "neighborhoods": list(NBR.values()),
+        "roads": [{k: r[k] for k in ("id", "road_name", "road_type", "lanes", "speed_limit", "capacity",
+                                     "neighborhood_id", "status", "geometry", "start_latitude",
+                                     "start_longitude", "end_latitude", "end_longitude")} for r in ROADS],
+        "river": RIVER, "lake": LAKE,
+        "transit_routes": [{"id": r[0], "name": r[1], "stops": r[2]} for r in TRANSIT_ROUTES],
+    }
+
+# ---------------------------------------------------------------- KPIs & series
+@app.get("/api/kpis")
+def kpis(range: str = Query("24h"), at: str | None = None):
+    return _jsonable(store.kpis(_hours(range), _at(at)))
+
+@app.get("/api/series/{metric}")
+def series(metric: str, range: str = Query("24h"), at: str | None = None, bucket: int = 1):
+    bucket = bucket if _hours(range) > 48 else 1
+    return _jsonable({"metric": metric, "range": range,
+                      "points": store.series(metric, _hours(range), _at(at), bucket)})
+
+@app.get("/api/neighborhoods")
+def neighborhoods(at: str | None = None):
+    return _jsonable(store.neighborhood_latest(_at(at)))
+
+@app.get("/api/roads")
+def roads(at: str | None = None):
+    return _jsonable(store.roads_latest(_at(at)))
+
+@app.get("/api/sensors")
+def sensors(at: str | None = None, type: str | None = None):
+    rows = store.sensors_latest(_at(at))
+    if type:
+        rows = [r for r in rows if r["sensor_type"] == type]
+    return _jsonable(rows)
+
+@app.get("/api/sensors/{sensor_id}/history")
+def sensor_history(sensor_id: str, hours: float = 24):
+    return _jsonable({"sensor_id": sensor_id, "points": store.sensor_history(sensor_id, hours)})
+
+@app.get("/api/transit/vehicles")
+def transit_vehicles(at: str | None = None):
+    snap = store.snapshot(_at(at))
+    return _jsonable(snap["transit"])
+
+@app.get("/api/map-state")
+def map_state(at: str | None = None, mode: str = "traffic"):
+    t = store._nearest(_at(at))
+    snap = store.snapshot(t)
+    return _jsonable({
+        "time": t.isoformat(), "mode": mode,
+        "neighborhoods": store.neighborhood_latest(t),
+        "roads": store.roads_latest(t),
+        "sensors": store.sensors_latest(t),
+        "transit": snap["transit"],
+        "kpis": store.kpis(1, t),
+    })
+
+@app.get("/api/time-machine/meta")
+def tm_meta():
+    times = [t.isoformat() for t in store.times[::max(1, len(store.times) // 200)]]
+    return {"start": store.start.isoformat(), "end": store.now.isoformat(),
+            "step": "1h", "sampled_times": times, "total_hours": len(store.times)}
+
+@app.get("/api/events")
+def events(range: str = Query("24h"), at: str | None = None):
+    return _jsonable(store.events(_hours(range), _at(at)))
+
+@app.get("/api/anomalies")
+def anomalies():
+    return _jsonable(store.anomalies())
+
+# ---------------------------------------------------------------- scenarios
+class ScenarioRequest(BaseModel):
+    scenario_type: str = "traffic_surge"
+    scenario_name: str | None = None
+    label: str | None = None
+    duration_hours: int = 12
+    start_offset_hours: int = 0
+    road_id: str | None = None
+    neighborhood_ids: list[str] | None = None
+    neighborhood_id: str | None = None
+    capacity_reduction_pct: float | None = None
+    traffic_increase_pct: float | None = None
+    rainfall_mm_h: float | None = None
+    frequency_increase_pct: float | None = None
+    demand_increase_pct: float | None = None
+    route_ids: list[str] | None = None
+    description: str = ""
+
+@app.get("/api/scenarios/types")
+def scenario_types():
+    return SCENARIO_TYPES
+
+@app.post("/api/scenarios/run")
+def run_scenario_ep(req: ScenarioRequest):
+    params = req.model_dump(exclude_none=True)
+    scenario = run_scenario(store, params)
+    return _jsonable(scenario)
+
+@app.get("/api/scenarios")
+def list_scenarios():
+    rows = []
+    for s in store.scenarios.values():
+        rows.append({k: s[k] for k in ("id", "scenario_name", "scenario_type", "status",
+                                       "model_version", "created_at", "simulation_start", "summary")})
+    return _jsonable(list(reversed(rows)))
+
+@app.get("/api/scenarios/{scenario_id}")
+def get_scenario(scenario_id: str):
+    s = store.scenarios.get(scenario_id)
+    if not s:
+        return JSONResponse(status_code=404, content={"detail": "scenario not found"})
+    return _jsonable(s)
+
+# ---------------------------------------------------------------- AI
+class AskRequest(BaseModel):
+    question: str
+
+@app.get("/api/ai/suggested-questions")
+def suggested():
+    return SUGGESTED_QUESTIONS
+
+@app.post("/api/ai/ask")
+def ask(req: AskRequest):
+    if not req.question.strip():
+        return JSONResponse(status_code=400, content={"detail": "question is required"})
+    return _jsonable(investigate(req.question.strip(), store))
+
+@app.get("/api/ai/investigations")
+def investigations():
+    return _jsonable(store.investigations[-20:][::-1])
+
+# ---------------------------------------------------------------- ingestion / demo
+class TickRequest(BaseModel):
+    profile: str | None = None
+    crisis_neighborhoods: list[str] | None = None
+
+@app.post("/api/ingest/tick")
+def ingest_tick(req: TickRequest | None = None):
+    r = req or TickRequest()
+    result = store.tick(profile=r.profile,
+                        crisis_neighborhoods=set(r.crisis_neighborhoods) if r.crisis_neighborhoods is not None else None)
+    return _jsonable({**result, "kpis": store.kpis(1), "counts": store.counts()})
+
+@app.post("/api/ingest/reset")
+def ingest_reset():
+    store.reset()
+    return {"ok": True, "sim_time": store.now.isoformat(), "rows": store.counts()}
+
+@app.post("/api/demo/crisis")
+def demo_crisis():
+    affected = ["riverbend", "downtown", "lakeview"]
+    result = store.tick(profile="combined_crisis", crisis_neighborhoods=set(affected))
+    # advance a few hours so anomalies + map reflect the event
+    for _ in range(3):
+        result = store.tick(profile="combined_crisis", crisis_neighborhoods=set(affected))
+    ms = {"time": store.now.isoformat(), "neighborhoods": store.neighborhood_latest(),
+          "roads": store.roads_latest(), "kpis": store.kpis(1)}
+    payload = {"ok": True, "event": "City Crisis Simulation", "affected_neighborhoods": affected,
+               "tick": result, "kpis": store.kpis(1), "events": store.events(6),
+               "anomalies": store.anomalies()[:10],
+               "map_state": ms}
+    _schedule_broadcast(payload)
+    return _jsonable(payload)
+
+class InterventionRequest(BaseModel):
+    intervention: str = "transit_boost"   # transit_boost | signal_priority | road_metering
+
+@app.post("/api/demo/intervention")
+def demo_intervention(req: InterventionRequest):
+    affected = sorted(store.crisis_neighborhoods) or ["riverbend", "downtown", "lakeview"]
+    if req.intervention == "transit_boost":
+        params = {"scenario_type": "transit_expansion", "frequency_increase_pct": 30,
+                  "neighborhood_ids": affected, "duration_hours": 12,
+                  "label": "Crisis intervention: +30% transit frequency"}
+    elif req.intervention == "signal_priority":
+        params = {"scenario_type": "traffic_surge", "traffic_increase_pct": -12,
+                  "neighborhood_ids": affected, "duration_hours": 12,
+                  "label": "Crisis intervention: signal priority (-12% effective demand)"}
+    else:
+        params = {"scenario_type": "road_closure", "road_id": "river_road",
+                  "capacity_reduction_pct": 40, "neighborhood_ids": affected,
+                  "duration_hours": 6, "label": "Crisis intervention: meter River Road access"}
+    scenario = run_scenario(store, params)
+    payload = {"ok": True, "intervention": req.intervention, "scenario": scenario,
+               "current_kpis": store.kpis(1)}
+    _schedule_broadcast(payload)
+    return _jsonable(payload)
+
+# ---------------------------------------------------------------- reports
+@app.get("/api/reports/{kind}")
+def report(kind: str):
+    return _jsonable(build_report(store, kind))
+
+@app.get("/api/reports/{kind}/pdf")
+def report_pdf(kind: str):
+    data = pdf_bytes(build_report(store, kind))
+    return Response(content=data, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="chronos-{kind}-report.pdf"'})
+
+# ---------------------------------------------------------------- websocket + live loop
+async def _broadcast(payload: dict):
+    dead = []
+    for ws in list(_ws_clients):
+        try:
+            await ws.send_text(json.dumps(payload, default=str))
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        _ws_clients.discard(ws)
+
+def _schedule_broadcast(payload: dict):
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(_broadcast({"type": "tick", **payload}))
+    except RuntimeError:
+        pass
+
+@app.websocket("/ws/live")
+async def ws_live(ws: WebSocket):
+    await ws.accept()
+    _ws_clients.add(ws)
+    try:
+        await ws.send_text(json.dumps({"type": "hello", "mode": store.mode,
+                                       "sim_time": store.now.isoformat(),
+                                       "tiger_connected": store.mode == "tiger-cloud-postgres"}))
+        while True:
+            try:
+                msg = await asyncio.wait_for(ws.receive_text(), timeout=30)
+                if msg.strip() == "ping":
+                    await ws.send_text(json.dumps({"type": "pong", "sim_time": store.now.isoformat()}))
+            except asyncio.TimeoutError:
+                await ws.send_text(json.dumps({"type": "heartbeat", "sim_time": store.now.isoformat()}))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        _ws_clients.discard(ws)
+
+async def _live_loop():
+    await asyncio.sleep(6)
+    while True:
+        if _live_enabled:
+            try:
+                result = store.tick()
+                await _broadcast({"type": "tick", "tick": result, "kpis": store.kpis(1)})
+            except Exception as e:
+                log.warning("live tick failed: %s", e)
+        await asyncio.sleep(_live_interval)
+
+@app.on_event("startup")
+async def _startup():
+    asyncio.create_task(_live_loop())
+    log.info("CHRONOS backend ready · mode=%s · sim_time=%s · rows=%s",
+             store.mode, store.now.isoformat(), store.counts())
