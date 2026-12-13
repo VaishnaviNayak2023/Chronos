@@ -582,9 +582,12 @@ class PostgresStore(LocalStore):
                 (start, end))
             r = rows[0] if rows else {}
             base = super().kpis(hours, at)
+            FALLBACK = {"congestion": "avg_congestion", "speed": "avg_speed_kmh", "aqi": "citywide_aqi",
+                        "pm25": "avg_pm25", "no2": "avg_no2", "temp": "avg_temperature",
+                        "hum": "avg_humidity", "delay": "avg_delay_min"}
             def num(k, nd=2):
                 v = r.get(k)
-                return round(float(v), nd) if v is not None else base[k]
+                return round(float(v), nd) if v is not None else base[FALLBACK[k]]
             base.update({"avg_congestion": num("congestion", 3), "avg_speed_kmh": num("speed", 1),
                          "citywide_aqi": num("aqi", 1), "avg_pm25": num("pm25", 1), "avg_no2": num("no2", 1),
                          "avg_temperature": num("temp", 1), "avg_humidity": num("hum", 1),

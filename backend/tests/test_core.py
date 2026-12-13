@@ -140,3 +140,19 @@ def test_stations_no_key_unavailable(monkeypatch):
     out = fetch_stations("Indore", 22.7196, 75.8577)
     assert out["available"] is False
     assert "not configured" in out["reason"]
+
+# ---------------------------------------------------------------- KPI NULL-window fallback
+def test_kpis_null_sql_falls_back_to_local_values():
+    """Empty SQL window (all AVG NULL) must fall back to local KPI keys, not KeyError."""
+    from database.store import PostgresStore
+    s = PostgresStore.__new__(PostgresStore)
+    LocalStore.__init__(s, seed=42, days=2)  # in-memory only; no DB connection
+    s.errors = []
+    def fake(sql, params=()):
+        return [{"congestion": None, "speed": None, "aqi": None, "pm25": None,
+                 "no2": None, "temp": None, "hum": None, "delay": None, "energy": None}]
+    s.execute_readonly = fake
+    out = s.kpis(24)
+    assert out["source"] == "tiger-cloud-sql"
+    assert out["avg_congestion"] is not None
+    assert out["citywide_aqi"] is not None
