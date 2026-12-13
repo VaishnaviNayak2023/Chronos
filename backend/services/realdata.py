@@ -280,15 +280,21 @@ def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 1
     """Real road geometry around a point from OpenStreetMap (Overpass API)."""
     radius_m = max(200, min(int(radius_m or 3000), 20000))
     limit = max(1, min(int(limit or 150), 500))
-    query = (f'[out:json][timeout:30];way["highway"](around:{radius_m},{lat},{lng});out geom 400;')
-    try:
-        with httpx.Client(timeout=45, headers={"User-Agent": "chronos-realdata/1.0"}) as client:
-            r = client.post("https://overpass-api.de/api/interpreter",
-                            data={"data": query})
-            r.raise_for_status()
-            payload = r.json()
-    except Exception as e:
-        raise RuntimeError(f"OpenStreetMap Overpass request failed: {e}") from e
+    query = (f'[out:json][timeout:60];way["highway"](around:{radius_m},{lat},{lng});out geom 400;')
+    last_err = None
+    for attempt in range(2):  # public Overpass is slow/flaky; one retry before giving up
+        try:
+            with httpx.Client(timeout=90, headers={"User-Agent": "chronos-realdata/1.0"}) as client:
+                r = client.post("https://overpass-api.de/api/interpreter",
+                                data={"data": query})
+                r.raise_for_status()
+                payload = r.json()
+            break
+        except Exception as e:
+            last_err = e
+            payload = None
+    if payload is None:
+        raise RuntimeError(f"OpenStreetMap Overpass request failed after retry: {last_err}")
     roads = []
     for el in payload.get("elements", []):
         geom = el.get("geometry") or []

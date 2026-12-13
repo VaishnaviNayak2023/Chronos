@@ -68,9 +68,19 @@ export default function RealCitiesPage() {
     } finally { setSnapLoading(false); }
   }
 
+  function fmtResult(kind: string, r: any): string {
+    if (kind === "ingest") return `Ingested into Tiger Cloud: +${r.inserted_weather} weather, +${r.inserted_air} air rows · source ${r.source} · ${fmtTime(r.ingested_at)}`;
+    if (kind === "roads") return `OpenStreetMap roads within ${fmtInt(r.radius_m)} m: ${fmtInt(r.count)} ways. Top: ${((r.roads || []).slice(0, 8).map((x: any) => x.name || x.highway_type).join(", ") || "—")}`;
+    if (kind === "stations") {
+      if (!r.available) return `Ground stations unavailable: ${r.reason}`;
+      return `OpenAQ ground stations (${r.count}): ${(r.stations || []).slice(0, 5).map((s: any) => `${s.name} — PM2.5 ${s.latest?.pm25?.value ?? "—"} (AQI ${s.aqi ?? "—"})`).join(" · ")}`;
+    }
+    return JSON.stringify(r).slice(0, 300);
+  }
+
   async function act(kind: string, fn: () => Promise<any>) {
     setBusy(kind); setMsg(null);
-    try { const r = await fn(); setMsg(JSON.stringify(r).slice(0, 300)); }
+    try { const r = await fn(); setMsg(fmtResult(kind, r)); }
     catch (e: any) { setMsg(`Failed: ${String(e.message || e)}`); }
     finally { setBusy(null); }
   }

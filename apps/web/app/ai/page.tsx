@@ -5,7 +5,6 @@ import { AiChat } from "@/components/AiPanel";
 import { Card, PanelTitle, Badge } from "@/components/ui";
 import { useApi } from "@/hooks/useApi";
 import { apiGet, fmtTime } from "@/lib/api";
-import { AiMessage } from "@/components/AiPanel";
 
 export default function AiPage() {
   const status = useApi<any>(`/api/status`, [], 15000);
@@ -72,7 +71,6 @@ export default function AiPage() {
         </div>
       </div>
 
-      <p className="hidden"><AiMessage msg={{ role: "user", q: "" }} /></p>
     </div>
   );
 }

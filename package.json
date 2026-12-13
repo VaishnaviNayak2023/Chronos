@@ -1,0 +1,24 @@
+{
+  "name": "chronos",
+  "version": "1.0.0",
+  "description": "**Make the city understandable across time.** CHRONOS reconstructs the past (Time Machine), monitors the present (live digital twin), simulates futures (Scenario Lab), and investigates anomalies with an evidence-based AI agent backed by **Tiger Cloud / TimescaleDB** and **Tiger MCP**.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VaishnaviNayak2023/Chronos.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/VaishnaviNayak2023/Chronos/issues"
+  },
+  "homepage": "https://github.com/VaishnaviNayak2023/Chronos#readme"
+}

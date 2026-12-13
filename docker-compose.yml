@@ -29,6 +29,7 @@ services:
       DATABASE_URL: postgresql://chronos:chronos_dev_only@db:5432/chronos
       TIGER_MCP_ENABLED: "false"
       TOMTOM_API_KEY: ${TOMTOM_API_KEY:-}
+      OPENAQ_API_KEY: ${OPENAQ_API_KEY:-}
       SIM_DAYS: "30"
     ports:
       - "8000:8000"
