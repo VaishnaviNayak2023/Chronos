@@ -22,6 +22,14 @@ Open http://localhost:3000 → redirects to the Overview command center.
 
 > **Honesty guarantee:** without Tiger credentials the backend runs in a clearly labelled `local-simulation-fallback` mode (status bar pill turns amber, Settings explains why). It never pretends Tiger Cloud or MCP is connected. Set `DATABASE_URL` to a Tiger Cloud service and the same code populates real hypertables and serves KPIs with SQL.
 
+## Real cities (live snapshots)
+
+The default dataset is the labelled simulation, but real places are served live via Open-Meteo (weather + CAMS air quality, no key; AQI = US EPA PM2.5 breakpoints):
+
+- `GET /api/cities?q=indore` — search 5 curated cities + the India registry (**5,017 towns** with population ≥10k or administrative seats, imported from GeoNames by `scripts/import_india_cities.py` → `backend/data/india_cities.json`; re-run the script to refresh). Results are disambiguated by state and ranked exact→prefix→contains, then population.
+- `GET /api/real/snapshot?city=<id>` — curated cities sample their neighborhoods; registry cities sample the town centre (`points_source=registry-center`, honest grid resolution). `?lat=..&lng=..&name=..` snapshots any coordinates.
+- Fetches are batched into one request per data kind and cached per point (`REAL_SNAPSHOT_TTL_S`, default 1800s, response carries a `cached` flag) to respect free-tier limits. Traffic is live only with `TOMTOM_API_KEY`; otherwise reported unavailable — never simulated as real. Snapshots are not persisted into the simulation hypertables.
+
 ## Connect real Tiger Cloud (production path)
 
 ```powershell
@@ -32,7 +40,7 @@ tiger config set read_only all                     # lock MCP to read-only
 tiger mcp install                                  # registers `tiger mcp start`
 ```
 
-Then copy `.env.example` → `.env`, set `DATABASE_URL` (from `tiger service get <id>`) plus `TIGER_SERVICE_ID`, restart the backend. Migrations (`database/migrations/001_init.sql`, `database/continuous_aggregates/002_continuous_aggregates.sql`) run automatically on first connect; the simulation engine seeds ~40k rows via batch inserts. Full detail: [docs/tiger-mcp-setup.md](docs/tiger-mcp-setup.md).
+Then copy `.env.example` → `.env`, set `DATABASE_URL` (from `tiger service get <id>`) plus `TIGER_SERVICE_ID`, restart the backend. Migrations (`database/migrations/001_init.sql`, `002_continuous_aggregates.sql`, `003_metric_source.sql`) run automatically on first connect; the simulation engine seeds ~40k rows via batch inserts. Full detail: [docs/tiger-mcp-setup.md](docs/tiger-mcp-setup.md).
 
 Docker alternative (local TimescaleDB mirror of the Tiger engine): `docker compose up` (db + backend + web). See [docker-compose.yml](docker-compose.yml).
 
@@ -83,10 +91,14 @@ scripts/             setup / ingestion / smoke-test helpers
 - **Tiger Cloud verified live:** service `chronos-app` (TimescaleDB 2.32.2 / PG18) — hypertables + continuous aggregates created, KPIs served via `tiger-cloud-sql`, live ticks persist new rows (row counts and `max(time)` advance in the DB).
 - **Tiger MCP verified live:** `tiger mcp start` tools (`db_query`, `db_schema`, …) answer AI questions with `execution_source=tiger-mcp` (congestion/energy/AQI/transit/road-priority/rain/co-rising/period intents). Fallbacks (direct read-only SQL, then labelled local-fallback) engage honestly when MCP is down.
 - Fixes landed during live verification: hypertables created after commit (Timescale 2.32/PG18 rejects same-transaction creation), planner SQL aligned to continuous-aggregate column names, fresh read-only DB connections per query, in-memory time aligned to DB `max(time)` on restart, scenario input validation returns 400 (not 500) for unknown road/type.
+- **Real-feed ingestion verified in Tiger:** migration `003_metric_source.sql` adds a `source` provenance column ('simulation' vs 'open-meteo-live'); `POST /api/real/ingest` persists live snapshots (Indore test: +1 weather/+1 air row, re-ingest idempotent at +0), `GET /api/real/ingested` reports per-table source counts. Optional poller via `REAL_INGEST_CITIES`/`REAL_INGEST_INTERVAL_S` (off unless configured).
+- **OSM roads & stations:** `GET /api/real/roads` returns real OpenStreetMap geometry around any city point (verified: 400 ways within 3 km of Indore centre). `GET /api/real/stations` probes OpenAQ ground stations — currently honestly unavailable (OpenAQ v2 retired HTTP 410; v3 needs a free API key).
+- **GTFS preview:** `POST /api/real/gtfs/preview` parses an uploaded GTFS zip (stops/routes/trips/stop_times counts + samples); garbage input → 400. No feed is bundled — transit ingestion per city remains future work.
+- **Tests:** `backend/tests/test_core.py` (17 pytest tests: AQI breakpoints, SQL guard, scenario validation, Airport Corridor traffic fix, registry search/cache, GTFS parser, LLM gating) all pass; `scripts/smoke_test.py` passes 15/15 against the live stack; `next build` passes with all 11 routes including `/real-cities`.
 
 ## Known limitations (stated, not hidden)
 
 - Scenario outputs are **illustrative estimates** from documented assumptions (BPR-inspired congestion, emission-proxy AQI, rain×low-lying flood indicator) — not validated forecasts or hydraulic/dispersion models.
-- The Docker/local-Postgres path is code-complete but untested here (no Docker/`psql` in this environment); the Tiger-hosted Postgres path above is the verified one. First-run migration/SQL errors surface in `/api/status` errors instead of failing silently.
-- Airport Corridor has air/weather sensors but no mapped roads in the city model, so traffic-correlation intents report "no traffic observations" for it rather than inventing data.
-- Sensor data is simulated by design (deterministic, persisted, queryable); external weather/AQI APIs can be wired via `WEATHER_API_KEY` later.
+- The Docker/local-Postgres path is code-complete (compose YAML validates: db/backend/web) but not runtime-tested here — no Docker/`psql` in this environment; the Tiger-hosted Postgres path above is the verified one. First-run migration/SQL errors surface in `/api/status` errors instead of failing silently.
+- Real traffic needs `TOMTOM_API_KEY` (code wired, key absent here — endpoints report unavailable, never fake it); real transit needs per-city GTFS feeds (preview parser exists, no bundled feed); CPCB/OpenAQ ground-station AQI needs an API key (OpenAQ v2 retired). Real snapshots cover weather + modelled air quality only.
+- Browser-level click-through QA was approximated with HTTP route/chunk checks + production build; no interactive browser automation available in this environment.

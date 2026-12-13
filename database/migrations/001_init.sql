@@ -205,6 +205,15 @@ CREATE TABLE IF NOT EXISTS anomaly_events (
 );
 CREATE INDEX IF NOT EXISTS idx_anomalies_detected ON anomaly_events(detected_at DESC);
 
+-- Provenance: 'simulation' (engine) vs 'open-meteo-live' (real-city ingest).
+-- Also applied idempotently by 003_metric_source.sql on existing databases.
+ALTER TABLE traffic_metrics      ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'simulation';
+ALTER TABLE air_quality_metrics  ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'simulation';
+ALTER TABLE weather_metrics      ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'simulation';
+ALTER TABLE water_level_metrics  ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'simulation';
+ALTER TABLE energy_metrics       ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'simulation';
+ALTER TABLE transit_metrics      ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'simulation';
+
 -- NOTE: hypertables are created by the backend (PostgresStore) in a separate
 -- transaction AFTER this file commits. TimescaleDB 2.32/PG18 rejects
 -- create_hypertable() in the same transaction that creates the table.

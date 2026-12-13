@@ -28,6 +28,7 @@ services:
     environment:
       DATABASE_URL: postgresql://chronos:chronos_dev_only@db:5432/chronos
       TIGER_MCP_ENABLED: "false"
+      TOMTOM_API_KEY: ${TOMTOM_API_KEY:-}
       SIM_DAYS: "30"
     ports:
       - "8000:8000"
@@ -38,7 +39,10 @@ services:
       - ./database:/app/database:ro
 
   web:
-    build: ./apps/web
+    build:
+      context: ./apps/web
+      args:
+        NEXT_PUBLIC_API_BASE: http://localhost:8000
     container_name: chronos-web
     environment:
       NEXT_PUBLIC_API_BASE: http://localhost:8000

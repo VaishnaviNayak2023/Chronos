@@ -404,6 +404,17 @@ class PostgresStore(LocalStore):
                     self.conn.rollback()
                     self.errors.append(f"continuous aggregates migration failed: {e}")
                     log.warning("continuous aggregates migration failed: %s", e)
+            src = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..",
+                                                "database", "migrations", "003_metric_source.sql"))
+            if os.path.exists(src):
+                try:
+                    with open(src, encoding="utf-8") as f:
+                        cur.execute(f.read())
+                    self.conn.commit()
+                except Exception as e:
+                    self.conn.rollback()
+                    self.errors.append(f"source-column migration failed: {e}")
+                    log.warning("source-column migration failed: %s", e)
         cur.execute("SELECT count(*) FROM traffic_metrics")
         n = cur.fetchone()[0]
         if n == 0:

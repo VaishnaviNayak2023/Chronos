@@ -29,7 +29,7 @@ _ROADS = [
     ("main_street",   "Main Street",       "arterial",   "north_hills","downtown",   4, 50, 2200),
     ("river_road",    "River Road",        "collector",  "riverbend",  "industrial", 2, 40, 1100),
     ("lakeview_dr",   "Lakeview Drive",    "collector",  "lakeview",   "riverbend",  2, 40, 1000),
-    ("airport_expy",  "Airport Expressway","expressway", "downtown",   "airport",    6, 80, 3600),
+    ("airport_expy",  "Airport Expressway","expressway", "airport",    "downtown",   6, 80, 3600),
     ("university_ave","University Avenue", "arterial",   "university", "downtown",   4, 45, 2000),
     ("old_town_rd",   "Old Town Road",     "collector",  "old_town",   "downtown",   3, 40, 1500),
     ("industrial_hwy","Industrial Highway","arterial",   "industrial", "downtown",   4, 60, 2600),

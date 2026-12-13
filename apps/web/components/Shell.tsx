@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   LayoutDashboard, Globe2, History, FlaskConical, BrainCircuit, Leaf,
-  CarFront, Zap, FileText, Settings as SettingsIcon, Bell, Sparkles, X, Database,
+  CarFront, Zap, FileText, Settings as SettingsIcon, Bell, Sparkles, X, Database, MapPin,
 } from "lucide-react";
 import { useStatus } from "@/hooks/useApi";
 import { fmtTime, API_BASE } from "@/lib/api";
@@ -17,6 +17,7 @@ const NAV = [
   { href: "/scenario-lab", label: "Scenario Lab", icon: FlaskConical },
   { href: "/ai", label: "AI Intelligence", icon: BrainCircuit },
   { href: "/environment", label: "Environmental Monitor", icon: Leaf },
+  { href: "/real-cities", label: "Real Cities", icon: MapPin },
   { href: "/traffic", label: "Traffic Intelligence", icon: CarFront },
   { href: "/energy", label: "Energy Monitor", icon: Zap },
   { href: "/reports", label: "Reports", icon: FileText },

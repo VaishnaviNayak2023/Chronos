@@ -1,22 +1,30 @@
 """Real-city data providers (live, on-demand snapshots).
 
-The simulation engine remains the default demo dataset. This module proves
-the same store/UI shape can serve REAL cities:
+The simulation engine remains the default demo dataset. This module serves
+REAL places through the same snapshot shape:
 
-* Weather + air quality: Open-Meteo (free, no API key) — live current values
-  per neighborhood coordinate. AQI uses the same US EPA PM2.5 breakpoints as
-  the simulation engine (`simulation.engine.aqi_from_pm25`).
-* Traffic speed: TomTom Traffic Flow API, used only when TOMTOM_API_KEY is
-  configured; otherwise traffic is reported as unavailable (never faked).
-* Transit: requires a per-city GTFS feed — not wired yet; reported as such.
+* Curated cities (below): neighborhood-level points for Bengaluru, Mumbai,
+  Delhi, London, New York.
+* India registry (`backend/data/india_cities.json`, built by
+  `scripts/import_india_cities.py` from GeoNames): 5,000+ towns searchable
+  via `search_cities`; snapshots sample the town centre point (labelled
+  `registry-center` — small-town real data is grid-model resolution, and
+  the payload says so).
+* Custom coordinates: any lat/lng snapshot without a registry entry.
+* Weather + air quality: Open-Meteo (free, no API key), fetched in ONE
+  batched request per kind for all points, cached per point for
+  REAL_SNAPSHOT_TTL_S seconds (default 1800) to respect free-tier limits.
+  AQI uses the same US EPA PM2.5 breakpoints as the simulation engine.
+* Traffic speed: TomTom Traffic Flow API, only when TOMTOM_API_KEY is set;
+  otherwise reported unavailable (never faked).
+* Transit: needs a per-city GTFS feed — not wired yet; reported as such.
 
-Snapshots are fetched live on request and labelled with their real source
-and fetch time. They are NOT persisted into the simulation hypertables
-(those stay simulation-labelled); persisting real feeds would be an
-ingestion job writing with a source tag.
+Snapshots are labelled with real source + fetch time and a per-point
+`cached` flag. They are NOT persisted into the simulation hypertables
+(those stay simulation-labelled).
 """
 from __future__ import annotations
-import logging, os
+import json, logging, os, threading, time
 from datetime import datetime, timezone
 
 import httpx
@@ -29,7 +37,7 @@ def _n(nid, name, lat, lng):
     return {"id": nid, "name": name, "lat": lat, "lng": lng}
 
 CITIES: dict[str, dict] = {
-    "bengaluru": {"name": "Bengaluru", "country": "India", "tz_hint": "Asia/Kolkata",
+    "bengaluru": {"name": "Bengaluru", "country": "India", "state": "Karnataka", "tz_hint": "Asia/Kolkata",
                   "center": {"lat": 12.9716, "lng": 77.5946},
                   "neighborhoods": [
                       _n("mg_road", "MG Road", 12.9759, 77.6073),
@@ -39,7 +47,7 @@ CITIES: dict[str, dict] = {
                       _n("jp_nagar", "JP Nagar", 12.9077, 77.5857),
                       _n("peenya", "Peenya", 13.0285, 77.5185),
                   ]},
-    "mumbai": {"name": "Mumbai", "country": "India", "tz_hint": "Asia/Kolkata",
+    "mumbai": {"name": "Mumbai", "country": "India", "state": "Maharashtra", "tz_hint": "Asia/Kolkata",
                "center": {"lat": 19.0760, "lng": 72.8777},
                "neighborhoods": [
                    _n("andheri", "Andheri", 19.1136, 72.8697),
@@ -49,7 +57,7 @@ CITIES: dict[str, dict] = {
                    _n("colaba", "Colaba", 18.9067, 72.8147),
                    _n("powai", "Powai", 19.1176, 72.9060),
                ]},
-    "delhi": {"name": "Delhi", "country": "India", "tz_hint": "Asia/Kolkata",
+    "delhi": {"name": "Delhi", "country": "India", "state": "Delhi", "tz_hint": "Asia/Kolkata",
               "center": {"lat": 28.7041, "lng": 77.1025},
               "neighborhoods": [
                   _n("connaught_place", "Connaught Place", 28.6315, 77.2167),
@@ -59,7 +67,7 @@ CITIES: dict[str, dict] = {
                   _n("laxmi_nagar", "Laxmi Nagar", 28.6304, 77.2778),
                   _n("dwarka", "Dwarka", 28.5921, 77.0460),
               ]},
-    "london": {"name": "London", "country": "United Kingdom", "tz_hint": "Europe/London",
+    "london": {"name": "London", "country": "United Kingdom", "state": None, "tz_hint": "Europe/London",
                "center": {"lat": 51.5074, "lng": -0.1278},
                "neighborhoods": [
                    _n("westminster", "Westminster", 51.4995, -0.1248),
@@ -69,7 +77,7 @@ CITIES: dict[str, dict] = {
                    _n("southwark", "Southwark", 51.5035, -0.0805),
                    _n("ealing", "Ealing", 51.5128, -0.3089),
                ]},
-    "new_york": {"name": "New York", "country": "USA", "tz_hint": "America/New_York",
+    "new_york": {"name": "New York", "country": "USA", "state": None, "tz_hint": "America/New_York",
                  "center": {"lat": 40.7128, "lng": -74.0060},
                  "neighborhoods": [
                      _n("midtown", "Midtown Manhattan", 40.7580, -73.9855),
@@ -83,12 +91,163 @@ CITIES: dict[str, dict] = {
 
 WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
 AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+WEATHER_VARS = "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,wind_direction_10m,pressure_msl"
+AIR_VARS = "pm2_5,pm10,nitrogen_dioxide,ozone,carbon_monoxide"
+
+# ---------------------------------------------------------------- India registry
+_REGISTRY: list[dict] | None = None
+_REGISTRY_META: dict = {}
+_REG_LOCK = threading.Lock()
+
+def _registry_path() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.normpath(os.path.join(here, "..", "data", "india_cities.json"))
+
+def load_registry() -> list[dict]:
+    global _REGISTRY, _REGISTRY_META
+    if _REGISTRY is not None:
+        return _REGISTRY
+    with _REG_LOCK:
+        if _REGISTRY is not None:
+            return _REGISTRY
+        path = _registry_path()
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    payload = json.load(f)
+                _REGISTRY = payload.get("cities", [])
+                _REGISTRY_META = {k: payload.get(k) for k in ("source", "generated_at", "count", "min_population")}
+                log.info("India city registry loaded: %s cities", len(_REGISTRY))
+            except Exception as e:
+                log.warning("India city registry failed to load (%s): %s", path, e)
+                _REGISTRY, _REGISTRY_META = [], {}
+        else:
+            log.warning("India city registry not found at %s — run scripts/import_india_cities.py", path)
+            _REGISTRY = []
+        return _REGISTRY
+
+def registry_info() -> dict:
+    load_registry()
+    return dict(_REGISTRY_META)
+
+def _by_id() -> dict[str, dict]:
+    return {c["id"]: c for c in load_registry()}
+
+def _curated_entry(cid: str, c: dict) -> dict:
+    return {"id": cid, "name": c["name"], "country": c["country"], "state": c.get("state"),
+            "lat": c["center"]["lat"], "lng": c["center"]["lng"], "population": None,
+            "source": "curated", "has_neighborhoods": True}
+
+def _registry_entry(c: dict) -> dict:
+    return {"id": c["id"], "name": c["name"], "country": "India", "state": c.get("state"),
+            "lat": c["lat"], "lng": c["lng"], "population": c.get("population", 0),
+            "source": "geonames-registry", "has_neighborhoods": False}
+
+def _score(query: str, entry: dict, names: list[str]) -> int | None:
+    """0 exact, 1 prefix, 2 substring (name/state/alias). None = no match."""
+    q = query.lower()
+    for n in names:
+        nl = (n or "").lower()
+        if nl == q:
+            return 0
+        if nl.startswith(q):
+            return 1
+    if q in entry["name"].lower() or q in (entry.get("state") or "").lower():
+        return 2
+    if any(q in (a or "").lower() for a in names):
+        return 3
+    return None
+
+def search_cities(q: str = "", limit: int = 20, offset: int = 0) -> dict:
+    limit = max(1, min(int(limit or 20), 100))
+    offset = max(0, int(offset or 0))
+    q = (q or "").strip()
+    scored: list[tuple[int, int, dict]] = []  # (score, -population, entry)
+    for cid, c in CITIES.items():
+        e = _curated_entry(cid, c)
+        s = _score(q, e, [c["name"]]) if q else 1
+        if s is not None:
+            scored.append((s, 0, e))
+    for c in load_registry():
+        e = _registry_entry(c)
+        if not q:
+            s = 1
+        else:
+            s = _score(q, e, [c["name"], c.get("asciiname", "")] + list(c.get("aliases") or []))
+        if s is not None:
+            scored.append((s, -(c.get("population") or 0), e))
+    scored.sort(key=lambda t: (t[0], t[1], t[2]["name"].lower()))
+    total = len(scored)
+    return {"query": q, "total": total, "limit": limit, "offset": offset,
+            "registry": registry_info(),
+            "results": [e for _, _, e in scored[offset:offset + limit]]}
 
 def list_cities() -> list[dict]:
+    """Backward-compatible curated list (GET /api/cities without query)."""
     return [{"id": cid, "name": c["name"], "country": c["country"],
              "center": c["center"], "neighborhood_count": len(c["neighborhoods"]),
              "neighborhoods": c["neighborhoods"]}
             for cid, c in sorted(CITIES.items())]
+
+# ---------------------------------------------------------------- snapshot cache
+_TTL_S = int(os.environ.get("REAL_SNAPSHOT_TTL_S", "1800") or 1800)
+_CACHE: dict[tuple, tuple[float, dict]] = {}
+_CACHE_LOCK = threading.Lock()
+
+def _cache_get(kind: str, lat: float, lng: float):
+    key = (kind, round(lat, 3), round(lng, 3))
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit and hit[0] > time.time():
+            return hit[1]
+    return None
+
+def _cache_put(kind: str, lat: float, lng: float, value: dict):
+    key = (kind, round(lat, 3), round(lng, 3))
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.time() + _TTL_S, value)
+
+def _batch_fetch(client: httpx.Client, url: str, var_key: str, vars_: str,
+                 points: list[dict]) -> list[dict | None]:
+    """One Open-Meteo request for all points (comma-separated coords)."""
+    if not points:
+        return []
+    params = {"latitude": ",".join(str(p["lat"]) for p in points),
+              "longitude": ",".join(str(p["lng"]) for p in points),
+              "timezone": "auto", var_key: vars_}
+    r = client.get(url, params=params, timeout=20)
+    r.raise_for_status()
+    data = r.json()
+    if isinstance(data, dict):
+        data = [data]
+    return list(data) + [None] * (len(points) - len(data))
+
+def _parse_weather(data: dict) -> dict:
+    cur = data.get("current", {}) or {}
+    return {"temperature_c": cur.get("temperature_2m"),
+            "humidity_%": cur.get("relative_humidity_2m"),
+            "precipitation_mm": cur.get("precipitation"),
+            "weather_code": cur.get("weather_code"),
+            "wind_speed_kmh": cur.get("wind_speed_10m"),
+            "wind_direction_deg": cur.get("wind_direction_10m"),
+            "pressure_hpa": cur.get("pressure_msl"),
+            "observed_at": cur.get("time"),
+            "timezone": data.get("timezone"),
+            "utc_offset_seconds": data.get("utc_offset_seconds"),
+            "source": "open-meteo-weather-live"}
+
+def _parse_air(data: dict) -> dict:
+    cur = data.get("current", {}) or {}
+    pm25 = cur.get("pm2_5")
+    return {"pm25_ugm3": pm25, "pm10_ugm3": cur.get("pm10"),
+            "no2_ugm3": cur.get("nitrogen_dioxide"),
+            "o3_ugm3": cur.get("ozone"), "co_ugm3": cur.get("carbon_monoxide"),
+            "aqi": round(aqi_from_pm25(pm25), 1) if pm25 is not None else None,
+            "aqi_basis": "US EPA PM2.5 breakpoints",
+            "observed_at": cur.get("time"),
+            "timezone": data.get("timezone"),
+            "utc_offset_seconds": data.get("utc_offset_seconds"),
+            "source": "open-meteo-air-quality-live"}
 
 def _traffic(client: httpx.Client, lat: float, lng: float, key: str | None):
     if not key:
@@ -97,67 +256,151 @@ def _traffic(client: httpx.Client, lat: float, lng: float, key: str | None):
         r = client.get("https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/10/json",
                        params={"point": f"{lat},{lng}", "key": key}, timeout=10)
         r.raise_for_status()
-        seg = r.json().get("flowSegmentData", {}).get("properties", {})
-        return {"current_speed_kmh": seg.get("currentSpeed"), "free_flow_speed_kmh": seg.get("freeFlowSpeed"),
-                "road_name": seg.get("roadName"), "source": "tomtom-traffic"}
+        seg = r.json().get("flowSegmentData", {}) or {}
+        props = seg.get("properties") or seg  # v4: fields are top-level; older style nested
+        return {"current_speed_kmh": props.get("currentSpeed"),
+                "free_flow_speed_kmh": props.get("freeFlowSpeed"),
+                "current_travel_time_s": props.get("currentTravelTime"),
+                "free_flow_travel_time_s": props.get("freeFlowTravelTime"),
+                "road_closure": props.get("roadClosure"),
+                "confidence": props.get("confidence"),
+                "frc": props.get("frc"),
+                "source": "tomtom-traffic"}
     except Exception as e:
         log.warning("TomTom traffic fetch failed at %s,%s: %s", lat, lng, e)
         return None
 
-def fetch_snapshot(city_id: str) -> dict:
-    city = CITIES.get(city_id)
-    if not city:
-        raise ValueError(f"unknown city '{city_id}'; valid: {sorted(CITIES)}")
+def _simplify_points(pts: list, max_pts: int = 14) -> list:
+    if len(pts) <= max_pts:
+        return pts
+    step = (len(pts) - 1) / (max_pts - 1)
+    return [pts[round(i * step)] for i in range(max_pts)]
+
+def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 150) -> dict:
+    """Real road geometry around a point from OpenStreetMap (Overpass API)."""
+    radius_m = max(200, min(int(radius_m or 3000), 20000))
+    limit = max(1, min(int(limit or 150), 500))
+    query = (f'[out:json][timeout:30];way["highway"](around:{radius_m},{lat},{lng});out geom 400;')
+    try:
+        with httpx.Client(timeout=45, headers={"User-Agent": "chronos-realdata/1.0"}) as client:
+            r = client.post("https://overpass-api.de/api/interpreter",
+                            data={"data": query})
+            r.raise_for_status()
+            payload = r.json()
+    except Exception as e:
+        raise RuntimeError(f"OpenStreetMap Overpass request failed: {e}") from e
+    roads = []
+    for el in payload.get("elements", []):
+        geom = el.get("geometry") or []
+        if len(geom) < 2:
+            continue
+        pts = _simplify_points([[round(g["lat"], 6), round(g["lon"], 6)] for g in geom])
+        tags = el.get("tags", {}) or {}
+        roads.append({"name": tags.get("name"), "highway_type": tags.get("highway"),
+                      "points": pts})
+    roads.sort(key=lambda r: (r["name"] is None, -len(r["points"])))
+    return {"source": "openstreetmap-overpass", "center": {"lat": lat, "lng": lng},
+            "radius_m": radius_m, "count": len(roads), "roads": roads[:limit]}
+
+def fetch_stations(city_name: str) -> dict:
+    """Ground air-quality stations via OpenAQ (CPCB stations feed OpenAQ).
+
+    Honest degradation: if the API is unreachable or requires a key, returns
+    available=False with the reason — callers must not present model data as
+    station data.
+    """
+    try:
+        with httpx.Client(timeout=20, headers={"User-Agent": "chronos-realdata/1.0"}) as client:
+            r = client.get("https://api.openaq.org/v2/locations",
+                           params={"country": "IN", "city": city_name,
+                                   "order_by": "lastUpdated", "sort": "desc", "limit": 20})
+        if r.status_code != 200:
+            hint = ("OpenAQ v2 was retired (HTTP 410); the v3 API requires a free API key"
+                    if r.status_code == 410 else "an API key may be required")
+            return {"available": False, "source": "openaq",
+                    "reason": f"OpenAQ API returned HTTP {r.status_code} ({hint})",
+                    "stations": []}
+        results = r.json().get("results", [])
+    except Exception as e:
+        return {"available": False, "source": "openaq",
+                "reason": f"OpenAQ request failed: {e}", "stations": []}
+    stations = []
+    for loc in results:
+        latest = {p.get("parameter"): {"value": p.get("lastValue"), "unit": p.get("unit")}
+                  for p in (loc.get("parameters") or []) if p.get("lastValue") is not None}
+        stations.append({"name": loc.get("location"), "city": loc.get("city"),
+                         "country": loc.get("country"), "coordinates": loc.get("coordinates"),
+                         "last_updated": loc.get("lastUpdated"), "latest": latest})
+    return {"available": True, "source": "openaq", "count": len(stations), "stations": stations}
+
+def _resolve(city_id: str | None, lat, lng, name):
+    """Return (city_id, city_name, country, state, points, points_source)."""
+    if lat is not None and lng is not None:
+        lat_f, lng_f = float(lat), float(lng)
+        if not (-90 <= lat_f <= 90 and -180 <= lng_f <= 180):
+            raise ValueError(f"invalid coordinates lat={lat_f} lng={lng_f}")
+        label = name or f"{lat_f:.4f},{lng_f:.4f}"
+        return None, label, None, None, [_n("center", label, lat_f, lng_f)], "custom-coordinates"
+    if not city_id:
+        raise ValueError("provide city (curated id or registry id) or lat+lng")
+    if city_id in CITIES:
+        c = CITIES[city_id]
+        return city_id, c["name"], c["country"], c.get("state"), c["neighborhoods"], "curated-neighborhoods"
+    reg = _by_id().get(city_id)
+    if reg:
+        return city_id, reg["name"], "India", reg.get("state"), \
+            [_n(reg["id"], reg["name"], reg["lat"], reg["lng"])], "registry-center"
+    raise ValueError(f"unknown city '{city_id}'; curated: {sorted(CITIES)}; "
+                     f"India registry: {len(load_registry())} cities (search via /api/cities?q=...)")
+
+def fetch_snapshot(city_id: str | None = None, lat=None, lng=None, name: str | None = None) -> dict:
+    city_id, city_name, country, state, points, points_source = _resolve(city_id, lat, lng, name)
     tomtom_key = os.environ.get("TOMTOM_API_KEY") or None
     fetched_at = datetime.now(timezone.utc).isoformat()
-    rows = []
-    with httpx.Client(timeout=15) as client:
-        for n in city["neighborhoods"]:
-            row: dict = {"id": n["id"], "name": n["name"], "lat": n["lat"], "lng": n["lng"],
-                         "weather": None, "air": None, "traffic": None, "error": None}
+    rows = [{"id": p["id"], "name": p["name"], "lat": p["lat"], "lng": p["lng"],
+             "weather": None, "air": None, "traffic": None, "cached": False, "error": None}
+            for p in points]
+    with httpx.Client(timeout=20) as client:
+        for kind, url, var_key, vars_, field, parser in (
+            ("weather", WEATHER_URL, "current", WEATHER_VARS, "weather", _parse_weather),
+            ("air", AIR_URL, "current", AIR_VARS, "air", _parse_air),
+        ):
+            missing_idx: list[int] = []
+            for i, (p, row) in enumerate(zip(points, rows)):
+                hit = _cache_get(kind, p["lat"], p["lng"])
+                if hit is not None:
+                    row[field] = hit
+                    row["cached"] = True
+                else:
+                    missing_idx.append(i)
+            if not missing_idx:
+                continue
+            missing_pts = [points[i] for i in missing_idx]
             try:
-                w = client.get(WEATHER_URL, params={
-                    "latitude": n["lat"], "longitude": n["lng"], "timezone": "auto",
-                    "current": "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,wind_direction_10m,pressure_msl",
-                }).json()
-                cur = w.get("current", {})
-                row["weather"] = {
-                    "temperature_c": cur.get("temperature_2m"),
-                    "humidity_%": cur.get("relative_humidity_2m"),
-                    "precipitation_mm": cur.get("precipitation"),
-                    "weather_code": cur.get("weather_code"),
-                    "wind_speed_kmh": cur.get("wind_speed_10m"),
-                    "wind_direction_deg": cur.get("wind_direction_10m"),
-                    "pressure_hpa": cur.get("pressure_msl"),
-                    "observed_at": cur.get("time"),
-                    "source": "open-meteo-weather-live",
-                }
+                results = _batch_fetch(client, url, var_key, vars_, missing_pts)
             except Exception as e:
-                row["error"] = f"weather fetch failed: {e}"
-            try:
-                a = client.get(AIR_URL, params={
-                    "latitude": n["lat"], "longitude": n["lng"], "timezone": "auto",
-                    "current": "pm2_5,pm10,nitrogen_dioxide,ozone,carbon_monoxide",
-                }).json()
-                cur = a.get("current", {})
-                pm25 = cur.get("pm2_5")
-                row["air"] = {
-                    "pm25_ugm3": pm25, "pm10_ugm3": cur.get("pm10"),
-                    "no2_ugm3": cur.get("nitrogen_dioxide"),
-                    "o3_ugm3": cur.get("ozone"), "co_ugm3": cur.get("carbon_monoxide"),
-                    "aqi": round(aqi_from_pm25(pm25), 1) if pm25 is not None else None,
-                    "aqi_basis": "US EPA PM2.5 breakpoints",
-                    "observed_at": cur.get("time"),
-                    "source": "open-meteo-air-quality-live",
-                }
-            except Exception as e:
-                row["error"] = (row["error"] + "; " if row["error"] else "") + f"air fetch failed: {e}"
-            row["traffic"] = _traffic(client, n["lat"], n["lng"], tomtom_key)
-            rows.append(row)
+                log.warning("batched %s fetch failed, falling back per-point: %s", kind, e)
+                results = []
+                for p in missing_pts:
+                    try:
+                        results.append(_batch_fetch(client, url, var_key, vars_, [p])[0])
+                    except Exception:
+                        results.append(None)
+            for i, data in zip(missing_idx, results):
+                p, row = points[i], rows[i]
+                if data is None:
+                    row["error"] = (row["error"] + "; " if row["error"] else "") + f"{kind} fetch failed"
+                    continue
+                parsed = parser(data)
+                row[field] = parsed
+                _cache_put(kind, p["lat"], p["lng"], parsed)
+        for p, row in zip(points, rows):
+            row["traffic"] = _traffic(client, p["lat"], p["lng"], tomtom_key)
     return {
-        "city": city_id, "city_name": city["name"], "country": city["country"],
+        "city": city_id, "city_name": city_name, "country": country, "state": state,
         "fetched_at": fetched_at, "mode": "real-live-snapshot",
-        "sources": {"weather_air": "open-meteo (live, no key)",
+        "points_source": points_source, "cache_ttl_s": _TTL_S,
+        "sources": {"weather_air": "open-meteo (live, no key; batched + cached)",
                     "traffic": "tomtom-traffic" if tomtom_key else "not configured (set TOMTOM_API_KEY) — reported unavailable, never simulated as real",
                     "transit": "not wired (needs per-city GTFS feed)"},
         "neighborhoods": rows,

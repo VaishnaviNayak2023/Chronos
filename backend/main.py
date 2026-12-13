@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio, json, logging, os
 from datetime import datetime, timedelta, timezone
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Body
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Body, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
@@ -20,7 +20,10 @@ from simulation.scenarios import run_scenario, SCENARIO_TYPES
 from agents.agent import investigate, SUGGESTED_QUESTIONS
 from agents.mcp_client import get_mcp_client
 from services.reports import build_report, pdf_bytes
-from services.realdata import list_cities, fetch_snapshot
+from services.realdata import (list_cities, search_cities, fetch_snapshot, fetch_osm_roads,
+                               fetch_stations, CITIES, load_registry)
+from services.real_ingest import ingest_snapshot, source_summary
+from services.gtfs import parse_gtfs_zip
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("chronos")
@@ -58,13 +61,82 @@ async def unhandled(request, exc):
 
 # ---------------------------------------------------------------- real cities (live snapshots)
 @app.get("/api/cities")
-def cities():
+def cities(q: str = Query(""), limit: int = Query(20), offset: int = Query(0), search: bool = Query(False)):
+    # No params (or search=false without q): curated cities, backward compatible.
+    # ?q=indore (or ?search=true): search curated + India registry (GeoNames).
+    if q or search:
+        return _jsonable(search_cities(q, limit, offset))
     return list_cities()
 
 @app.get("/api/real/snapshot")
-def real_snapshot(city: str = Query("bengaluru")):
+def real_snapshot(city: str | None = Query(None), lat: float | None = Query(None),
+                  lng: float | None = Query(None), name: str | None = Query(None)):
     try:
-        return _jsonable(fetch_snapshot(city))
+        cid = city
+        if lat is None and lng is None and not cid:
+            cid = "bengaluru"
+        return _jsonable(fetch_snapshot(city_id=cid, lat=lat, lng=lng, name=name))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+
+def _resolve_center(city: str | None, lat, lng):
+    if lat is not None and lng is not None:
+        return float(lat), float(lng)
+    if city in CITIES:
+        c = CITIES[city]["center"]
+        return c["lat"], c["lng"]
+    for reg in load_registry():
+        if reg["id"] == city:
+            return reg["lat"], reg["lng"]
+    raise ValueError(f"unknown city '{city}'; pass lat+lng or a curated/registry city id")
+
+def _resolve_city_name(city: str) -> str:
+    if city in CITIES:
+        return CITIES[city]["name"]
+    for reg in load_registry():
+        if reg["id"] == city:
+            return reg["name"]
+    return city
+
+@app.post("/api/real/ingest")
+def real_ingest(city: str | None = Query(None), lat: float | None = Query(None),
+                lng: float | None = Query(None), name: str | None = Query(None)):
+    try:
+        cid = city
+        if lat is None and lng is None and not cid:
+            cid = "bengaluru"
+        snap = fetch_snapshot(city_id=cid, lat=lat, lng=lng, name=name)
+        result = ingest_snapshot(store, snap)
+        return _jsonable({**result, "snapshot_fetched_at": snap["fetched_at"],
+                          "points_source": snap["points_source"]})
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+
+@app.get("/api/real/ingested")
+def real_ingested():
+    return _jsonable(source_summary(store))
+
+@app.get("/api/real/roads")
+def real_roads(city: str | None = Query(None), lat: float | None = Query(None),
+               lng: float | None = Query(None), radius: int = Query(3000), limit: int = Query(150)):
+    try:
+        clat, clng = _resolve_center(city, lat, lng)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    try:
+        return _jsonable(fetch_osm_roads(clat, clng, radius, limit))
+    except RuntimeError as e:
+        return JSONResponse(status_code=502, content={"detail": str(e)})
+
+@app.get("/api/real/stations")
+def real_stations(city: str = Query("Indore")):
+    return _jsonable(fetch_stations(_resolve_city_name(city)))
+
+@app.post("/api/real/gtfs/preview")
+async def gtfs_preview(file: UploadFile = File(...)):
+    try:
+        data = await file.read()
+        return _jsonable(parse_gtfs_zip(data))
     except ValueError as e:
         return JSONResponse(status_code=400, content={"detail": str(e)})
 
@@ -347,8 +419,27 @@ async def _live_loop():
                 log.warning("live tick failed: %s", e)
         await asyncio.sleep(_live_interval)
 
+async def _real_ingest_loop():
+    """Optional poller: REAL_INGEST_CITIES=id1,id2 REAL_INGEST_INTERVAL_S=3600.
+    Off unless REAL_INGEST_CITIES is set (protects free-tier quotas)."""
+    ids = [s.strip() for s in os.environ.get("REAL_INGEST_CITIES", "").split(",") if s.strip()]
+    if not ids:
+        return
+    interval = max(300, int(os.environ.get("REAL_INGEST_INTERVAL_S", "3600") or 3600))
+    await asyncio.sleep(20)
+    while True:
+        for cid in ids:
+            try:
+                snap = await asyncio.to_thread(fetch_snapshot, cid)
+                res = await asyncio.to_thread(ingest_snapshot, store, snap)
+                log.info("real ingest %s: +%s weather +%s air rows", cid, res["inserted_weather"], res["inserted_air"])
+            except Exception as e:
+                log.warning("real ingest loop failed for %s: %s", cid, e)
+        await asyncio.sleep(interval)
+
 @app.on_event("startup")
 async def _startup():
     asyncio.create_task(_live_loop())
+    asyncio.create_task(_real_ingest_loop())
     log.info("CHRONOS backend ready · mode=%s · sim_time=%s · rows=%s",
              store.mode, store.now.isoformat(), store.counts())
