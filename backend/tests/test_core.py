@@ -12,7 +12,7 @@ from simulation.scenarios import run_scenario
 from database.store import LocalStore
 from agents.sqlguard import validate_sql, ensure_limit
 from agents.agent import _evidence, _llm_narrative
-from services.realdata import search_cities, _cache_put, _cache_get, _simplify_points
+from services.realdata import search_cities, _cache_put, _cache_get, _simplify_points, fetch_stations
 from services.gtfs import parse_gtfs_zip
 
 STORE = LocalStore(seed=42, days=2)
@@ -133,3 +133,10 @@ def test_llm_narrative_unreachable_falls_back(monkeypatch):
     fallback = ("ans", [], [], "conf")
     out, used = _llm_narrative("q?", "city_summary", {}, fallback)
     assert out == fallback and used is False
+
+# ---------------------------------------------------------------- OpenAQ stations gating
+def test_stations_no_key_unavailable(monkeypatch):
+    monkeypatch.delenv("OPENAQ_API_KEY", raising=False)
+    out = fetch_stations("Indore", 22.7196, 75.8577)
+    assert out["available"] is False
+    assert "not configured" in out["reason"]

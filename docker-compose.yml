@@ -36,7 +36,10 @@ services:
       db:
         condition: service_healthy
     volumes:
-      - ./database:/app/database:ro
+      # store.py resolves migrations as <backend>/../../database/migrations,
+      # i.e. /database/migrations in-container. Mounting over /app/database
+      # would shadow the Python package — do not "fix" this to /app/database.
+      - ./database:/database:ro
 
   web:
     build:

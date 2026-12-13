@@ -129,8 +129,14 @@ def real_roads(city: str | None = Query(None), lat: float | None = Query(None),
         return JSONResponse(status_code=502, content={"detail": str(e)})
 
 @app.get("/api/real/stations")
-def real_stations(city: str = Query("Indore")):
-    return _jsonable(fetch_stations(_resolve_city_name(city)))
+def real_stations(city: str = Query("Indore"), lat: float | None = Query(None), lng: float | None = Query(None)):
+    clat, clng = lat, lng
+    if clat is None and clng is None:
+        try:
+            clat, clng = _resolve_center(city, None, None)
+        except ValueError:
+            pass
+    return _jsonable(fetch_stations(_resolve_city_name(city), clat, clng))
 
 @app.post("/api/real/gtfs/preview")
 async def gtfs_preview(file: UploadFile = File(...)):

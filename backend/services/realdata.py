@@ -302,36 +302,109 @@ def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 1
     return {"source": "openstreetmap-overpass", "center": {"lat": lat, "lng": lng},
             "radius_m": radius_m, "count": len(roads), "roads": roads[:limit]}
 
-def fetch_stations(city_name: str) -> dict:
-    """Ground air-quality stations via OpenAQ (CPCB stations feed OpenAQ).
+def _stations_center(city_name: str, lat, lng):
+    if lat is not None and lng is not None:
+        return float(lat), float(lng)
+    if city_name in CITIES:
+        c = CITIES[city_name]["center"]
+        return c["lat"], c["lng"]
+    for c in CITIES.values():
+        if c["name"].lower() == (city_name or "").lower():
+            return c["center"]["lat"], c["center"]["lng"]
+    reg = _by_id().get(city_name)
+    if reg:
+        return reg["lat"], reg["lng"]
+    matches = [r for r in load_registry()
+               if r["name"].lower() == (city_name or "").lower()
+               or (r.get("asciiname") or "").lower() == (city_name or "").lower()]
+    if matches:
+        best = max(matches, key=lambda r: r.get("population") or 0)
+        return best["lat"], best["lng"]
+    return None, None
 
-    Honest degradation: if the API is unreachable or requires a key, returns
-    available=False with the reason — callers must not present model data as
+def fetch_stations(city_name: str, lat=None, lng=None, radius_m: int = 25000) -> dict:
+    """Ground air-quality stations near a city via OpenAQ v3 (CPCB/MPPCB
+    stations in India feed OpenAQ). Requires OPENAQ_API_KEY (free at
+    openeaq.org). v3 has no cities endpoint: locations are searched by
+    coordinates+radius, latest values via /v3/locations/{id}/latest with
+    sensorsId mapped back to parameter names via the location's sensors.
+
+    Honest degradation: unconfigured/unreachable/no-stations all return
+    available=False with the reason — model data is never presented as
     station data.
     """
+    key = os.environ.get("OPENAQ_API_KEY", "").strip()
+    if not key:
+        return {"available": False, "source": "openaq-v3",
+                "reason": "not configured (set OPENAQ_API_KEY — free at https://openaq.org)",
+                "stations": []}
+    clat, clng = _stations_center(city_name, lat, lng)
+    radius_m = max(1000, min(int(radius_m or 25000), 25000))  # OpenAQ v3 caps radius at 25000
+    if clat is None:
+        return {"available": False, "source": "openaq-v3",
+                "reason": f"city '{city_name}' has no coordinates locally (not curated/registry); pass lat/lng",
+                "stations": []}
+    headers = {"X-API-Key": key, "User-Agent": "chronos-realdata/1.0"}
     try:
-        with httpx.Client(timeout=20, headers={"User-Agent": "chronos-realdata/1.0"}) as client:
-            r = client.get("https://api.openaq.org/v2/locations",
-                           params={"country": "IN", "city": city_name,
-                                   "order_by": "lastUpdated", "sort": "desc", "limit": 20})
-        if r.status_code != 200:
-            hint = ("OpenAQ v2 was retired (HTTP 410); the v3 API requires a free API key"
-                    if r.status_code == 410 else "an API key may be required")
-            return {"available": False, "source": "openaq",
-                    "reason": f"OpenAQ API returned HTTP {r.status_code} ({hint})",
-                    "stations": []}
-        results = r.json().get("results", [])
+        with httpx.Client(timeout=30, headers=headers) as client:
+            r = client.get("https://api.openaq.org/v3/locations",
+                           params={"coordinates": f"{clat},{clng}", "radius": int(radius_m), "limit": 50})
+            if r.status_code != 200:
+                return {"available": False, "source": "openaq-v3",
+                        "reason": f"OpenAQ v3 locations returned HTTP {r.status_code}: {r.text[:200]}",
+                        "stations": []}
+            locations = r.json().get("results", []) or []
+            def _last_utc(loc):
+                v = loc.get("datetimeLast")
+                return (v.get("utc") or "") if isinstance(v, dict) else (v or "")
+            locations.sort(key=_last_utc, reverse=True)
+            stations = []
+            for loc in locations[:10]:
+                lid = loc.get("id")
+                sensor_param = {}
+                for s in (loc.get("sensors") or []):
+                    p = s.get("parameter") or {}
+                    if s.get("id") is not None and p.get("name"):
+                        sensor_param[s["id"]] = p
+                latest: dict[str, dict] = {}
+                note = None
+                try:
+                    lr = client.get(f"https://api.openaq.org/v3/locations/{lid}/latest", timeout=20)
+                    if lr.status_code == 200:
+                        for m in (lr.json().get("results") or []):
+                            p = sensor_param.get(m.get("sensorsId"))
+                            if not p:
+                                continue
+                            latest[p["name"]] = {
+                                "value": m.get("value"), "unit": p.get("units"),
+                                "display_name": p.get("displayName"),
+                                "updated_utc": (m.get("datetime") or {}).get("utc")}
+                    else:
+                        note = f"latest HTTP {lr.status_code}"
+                except Exception as e:
+                    note = f"latest fetch failed: {e}"
+                pm25 = (latest.get("pm25") or {}).get("value")
+                stations.append({
+                    "id": lid, "name": loc.get("name"), "locality": loc.get("locality"),
+                    "provider": (loc.get("provider") or {}).get("name"),
+                    "owner": (loc.get("owner") or {}).get("name"),
+                    "coordinates": loc.get("coordinates"), "timezone": loc.get("timezone"),
+                    "last_updated": _last_utc(loc),
+                    "distance_m": loc.get("distance"),
+                    "latest": latest,
+                    "aqi": round(aqi_from_pm25(pm25), 1) if isinstance(pm25, (int, float)) else None,
+                    "aqi_basis": "US EPA PM2.5 breakpoints (station-measured PM2.5)",
+                    **({"note": note} if note else {})})
     except Exception as e:
-        return {"available": False, "source": "openaq",
-                "reason": f"OpenAQ request failed: {e}", "stations": []}
-    stations = []
-    for loc in results:
-        latest = {p.get("parameter"): {"value": p.get("lastValue"), "unit": p.get("unit")}
-                  for p in (loc.get("parameters") or []) if p.get("lastValue") is not None}
-        stations.append({"name": loc.get("location"), "city": loc.get("city"),
-                         "country": loc.get("country"), "coordinates": loc.get("coordinates"),
-                         "last_updated": loc.get("lastUpdated"), "latest": latest})
-    return {"available": True, "source": "openaq", "count": len(stations), "stations": stations}
+        return {"available": False, "source": "openaq-v3",
+                "reason": f"OpenAQ v3 request failed: {e}", "stations": []}
+    if not stations:
+        return {"available": False, "source": "openaq-v3",
+                "reason": f"no OpenAQ locations within {radius_m} m of {city_name} ({clat},{clng})",
+                "center": {"lat": clat, "lng": clng}, "stations": []}
+    return {"available": True, "source": "openaq-v3", "city_query": city_name,
+            "center": {"lat": clat, "lng": clng}, "radius_m": int(radius_m),
+            "count": len(stations), "stations": stations}
 
 def _resolve(city_id: str | None, lat, lng, name):
     """Return (city_id, city_name, country, state, points, points_source)."""
