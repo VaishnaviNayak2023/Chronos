@@ -58,6 +58,10 @@ ASSUMPTIONS = {
 
 def run_scenario(store, params: dict) -> dict:
     stype = params.get("scenario_type") or params.get("type") or "traffic_surge"
+    if stype not in SCENARIO_TYPES:
+        raise ValueError(f"unknown scenario_type '{stype}'; valid: {sorted(SCENARIO_TYPES)}")
+    if params.get("road_id") and params["road_id"] not in ROAD:
+        raise ValueError(f"unknown road_id '{params['road_id']}'; valid: {sorted(ROAD)}")
     name = params.get("scenario_name") or f"{SCENARIO_TYPES.get(stype, stype)} — {params.get('label','run')}"
     hours = int(params.get("duration_hours", 12))
     start_offset = int(params.get("start_offset_hours", 0))
@@ -171,7 +175,7 @@ def run_scenario(store, params: dict) -> dict:
             nbr_factor = effects["traffic_factor_zone"].get(nid, 1.0)
             if active and nid in effects["capacity_reduction"].values():
                 pass
-            closed_touch = any(ROAD[rid] and nid in ROAD[rid]["neighbors"] for rid in effects["capacity_reduction"])
+            closed_touch = any(rid in ROAD and nid in ROAD[rid]["neighbors"] for rid in effects["capacity_reduction"])
             traffic_share_new = nbr_factor * (1.25 if closed_touch and active else 1.0)
             new_aqi = _clamp(base_aqi * (0.62 + 0.38 * traffic_share_new), 5, 480) if active else base_aqi
             if rain and active:

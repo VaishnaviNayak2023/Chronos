@@ -78,12 +78,15 @@ scripts/             setup / ingestion / smoke-test helpers
 
 ## Verification performed
 
-- Backend imports and serves; ~38.6k seeded rows across 6 series (30 days hourly).
-- All 10 frontend routes build (`next build` ✓) and return HTTP 200; APIs smoke-tested (KPIs, map-state, AI intents incl. rain/energy/co-rising/scenario routing, crisis + intervention, PDF bytes, anomaly detection).
-- Tiger CLI v0.31.0 installed from the official installer; `tiger mcp list/get` verified real tool names (`db_query`, `db_schema`, `service_list`). Auth requires the operator's browser OAuth — until `tiger auth login` is run, the UI honestly shows **Tiger fallback / MCP offline**.
+- Backend imports and serves; ~40k seeded rows across 6 series (30 days hourly) persisted in Tiger Cloud hypertables.
+- All 10 frontend routes return HTTP 200; APIs smoke-tested live (KPIs, map-state, series, anomalies, AI intents, crisis + intervention, scenario runs, PDF bytes).
+- **Tiger Cloud verified live:** service `chronos-app` (TimescaleDB 2.32.2 / PG18) — hypertables + continuous aggregates created, KPIs served via `tiger-cloud-sql`, live ticks persist new rows (row counts and `max(time)` advance in the DB).
+- **Tiger MCP verified live:** `tiger mcp start` tools (`db_query`, `db_schema`, …) answer AI questions with `execution_source=tiger-mcp` (congestion/energy/AQI/transit/road-priority/rain/co-rising/period intents). Fallbacks (direct read-only SQL, then labelled local-fallback) engage honestly when MCP is down.
+- Fixes landed during live verification: hypertables created after commit (Timescale 2.32/PG18 rejects same-transaction creation), planner SQL aligned to continuous-aggregate column names, fresh read-only DB connections per query, in-memory time aligned to DB `max(time)` on restart, scenario input validation returns 400 (not 500) for unknown road/type.
 
 ## Known limitations (stated, not hidden)
 
 - Scenario outputs are **illustrative estimates** from documented assumptions (BPR-inspired congestion, emission-proxy AQI, rain×low-lying flood indicator) — not validated forecasts or hydraulic/dispersion models.
-- The Postgres/Tiger path is code-complete but was exercised only against the local fallback in this sandbox (no Tiger credentials/Docker available); first-run migration logs surface any SQL errors in Settings instead of failing silently.
+- The Docker/local-Postgres path is code-complete but untested here (no Docker/`psql` in this environment); the Tiger-hosted Postgres path above is the verified one. First-run migration/SQL errors surface in `/api/status` errors instead of failing silently.
+- Airport Corridor has air/weather sensors but no mapped roads in the city model, so traffic-correlation intents report "no traffic observations" for it rather than inventing data.
 - Sensor data is simulated by design (deterministic, persisted, queryable); external weather/AQI APIs can be wired via `WEATHER_API_KEY` later.

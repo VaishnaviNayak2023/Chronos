@@ -44,12 +44,17 @@ class LocalStore:
         self.crisis_active = False
         self.lock = threading.RLock()
         self._day_rng_seed = seed + 99
+        self._sim_days = days
         self._plan: DayPlan | None = None
         self._last_day = None
         tables, self.now = self.engine.generate_history(days=days)
         for k, rows in tables.items():
             self.tables[k] = sorted(rows, key=lambda r: r["time"])
-        # index by hour for O(1) snapshot / time-machine lookups
+        self._build_index()
+        self.anomalies_cache: list[dict] = []
+        self.investigations: list[dict] = []
+
+    def _build_index(self):
         self._by_hour: dict[str, dict[str, list[dict]]] = {}
         for k in TABLES:
             idx: dict[datetime, list[dict]] = {}
@@ -58,8 +63,15 @@ class LocalStore:
             self._by_hour[k] = idx
         self.times = sorted(self._by_hour["traffic"].keys())
         self.start = self.times[0]
-        self.anomalies_cache: list[dict] = []
-        self.investigations: list[dict] = []
+
+    def _align_to(self, end: datetime):
+        """Regenerate memory ending exactly at `end` (deterministic: identical
+        rows to the original seed for the overlapping window)."""
+        tables, last = self.engine.generate_history(days=self._sim_days, end=end)
+        self.tables = {k: sorted(rows, key=lambda r: r["time"]) for k, rows in tables.items()}
+        self._build_index()
+        self.now = last
+        self.anomalies_cache = []
 
     # ------------------------------------------------------------- ingestion
     def tick(self, profile: str | None = None, crisis_neighborhoods: set | None = None) -> dict:
@@ -353,6 +365,7 @@ class PostgresStore(LocalStore):
         self.errors: list[str] = []
         super().__init__(seed=seed, days=days)
         self.conn = None
+        self._db_lock = threading.Lock()
         self._connect_and_seed()
 
     def _connect_and_seed(self):
@@ -396,6 +409,13 @@ class PostgresStore(LocalStore):
         if n == 0:
             self._seed(cur)
             self.conn.commit()
+        cur.execute("SELECT max(time) FROM traffic_metrics")
+        mx = cur.fetchone()[0]
+        self.conn.commit()
+        if mx is not None:
+            mx = _aware(mx)
+            if mx != self.now:
+                self._align_to(mx)
         cur.close()
 
     def _seed(self, cur):
@@ -441,6 +461,7 @@ class PostgresStore(LocalStore):
         """Advance the simulator AND persist the new hour to Tiger Cloud."""
         result = super().tick(profile=profile, crisis_neighborhoods=crisis_neighborhoods)
         if self.conn:
+            self._db_lock.acquire()
             try:
                 cur = self.conn.cursor()
                 now = self.now
@@ -475,23 +496,30 @@ class PostgresStore(LocalStore):
                     pass
                 self.errors.append(f"tick persistence failed: {e}")
                 log.warning("tick persistence to Tiger failed: %s", e)
+            finally:
+                self._db_lock.release()
         return result
 
     def execute_readonly(self, sql: str, params: tuple = ()) -> list[dict]:
-        """Execute a validated SELECT in a read-only transaction."""
-        cur = self.conn.cursor()
-        try:
-            cur.execute("SET TRANSACTION READ ONLY")
-            cur.execute(sql, params)
-            cols = [d.name for d in cur.description] if cur.description else []
-            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-            self.conn.commit()
-            return rows
-        except Exception:
-            self.conn.rollback()
-            raise
-        finally:
-            cur.close()
+        """Execute a validated SELECT on a fresh read-only connection.
+
+        A new connection per query avoids cross-thread interleaving on the
+        shared seed/tick connection. psycopg3 binds with %s; callers may use
+        $n placeholders, which are translated here (each $n maps to params[n-1]).
+        """
+        import re
+        import psycopg
+        new_params: list = []
+        def _sub(m):
+            new_params.append(params[int(m.group(1)) - 1])
+            return "%s"
+        sql2 = re.sub(r"\$(\d+)", _sub, sql)
+        with psycopg.connect(self.database_url, connect_timeout=10) as conn:
+            conn.read_only = True
+            with conn.cursor() as cur:
+                cur.execute(sql2, tuple(new_params))
+                cols = [d.name for d in cur.description] if cur.description else []
+                return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def kpis(self, hours: float = 1, at: datetime | None = None) -> dict:
         try:

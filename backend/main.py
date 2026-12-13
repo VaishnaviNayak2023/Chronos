@@ -20,6 +20,7 @@ from simulation.scenarios import run_scenario, SCENARIO_TYPES
 from agents.agent import investigate, SUGGESTED_QUESTIONS
 from agents.mcp_client import get_mcp_client
 from services.reports import build_report, pdf_bytes
+from services.realdata import list_cities, fetch_snapshot
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("chronos")
@@ -54,6 +55,18 @@ def _jsonable(obj):
 async def unhandled(request, exc):
     log.exception("unhandled error on %s", request.url.path)
     return JSONResponse(status_code=500, content={"detail": f"Internal error: {exc.__class__.__name__}: {exc}"})
+
+# ---------------------------------------------------------------- real cities (live snapshots)
+@app.get("/api/cities")
+def cities():
+    return list_cities()
+
+@app.get("/api/real/snapshot")
+def real_snapshot(city: str = Query("bengaluru")):
+    try:
+        return _jsonable(fetch_snapshot(city))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
 
 # ---------------------------------------------------------------- status
 @app.get("/api/health")
@@ -178,7 +191,10 @@ def scenario_types():
 @app.post("/api/scenarios/run")
 def run_scenario_ep(req: ScenarioRequest):
     params = req.model_dump(exclude_none=True)
-    scenario = run_scenario(store, params)
+    try:
+        scenario = run_scenario(store, params)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
     return _jsonable(scenario)
 
 @app.get("/api/scenarios")

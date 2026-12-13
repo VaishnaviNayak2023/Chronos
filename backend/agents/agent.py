@@ -115,7 +115,7 @@ def _plan(question: str, store) -> dict:
         return {"intent": "energy_why", "sql": sql, "tables": ["energy_metrics", "weather_metrics"]}
 
     if re.search(r"electric|energy|grid|power", q) and re.search(r"most|highest|which|consum|demand|neighborhood", q):
-        sql = ("SELECT neighborhood_id, AVG(consumption_kwh) AS avg_kwh, AVG(grid_load_percentage) AS avg_grid_load\n"
+        sql = ("SELECT neighborhood_id, AVG(avg_consumption_kwh) AS avg_kwh, AVG(avg_grid_load) AS avg_grid_load\n"
                "FROM energy_hourly\n"
                f"WHERE bucket > '{hours_ago(24)}' AND bucket <= '{now.isoformat()}'\n"
                "GROUP BY 1 ORDER BY avg_kwh DESC LIMIT 8")
@@ -130,17 +130,18 @@ def _plan(question: str, store) -> dict:
         return {"intent": "energy_why", "sql": sql, "tables": ["energy_metrics", "weather_metrics"]}
 
     if re.search(r"priorit", q) and re.search(r"road|congestion", q):
-        sql = ("SELECT road_id, AVG(congestion_index) AS avg_congestion, AVG(average_speed) AS avg_speed,\n"
-               "       AVG(vehicle_count) AS avg_vehicles\n"
+        sql = ("SELECT road_id, AVG(avg_congestion) AS avg_congestion, AVG(avg_speed) AS avg_speed,\n"
+               "       AVG(avg_vehicle_count) AS avg_vehicles\n"
                "FROM traffic_hourly\n"
                f"WHERE bucket > '{hours_ago(24*7)}' AND bucket <= '{now.isoformat()}'\n"
                "GROUP BY 1 ORDER BY avg_congestion DESC LIMIT 16")
         return {"intent": "prioritize_roads", "sql": sql, "tables": ["traffic_hourly", "city_roads"]}
 
     if re.search(r"rush hour", q) and re.search(r"air|pollut|aqi|pm", q):
-        sql = ("SELECT neighborhood_id, AVG(aqi) AS avg_aqi,\n"
+        sql = ("SELECT neighborhood_id,\n"
                "       AVG(CASE WHEN EXTRACT(HOUR FROM time) IN (7,8,9,17,18,19) THEN aqi END) AS rush_aqi,\n"
-               "       AVG(CASE WHEN EXTRACT(HOUR FROM time) NOT IN (7,8,9,17,18,19) THEN aqi END) AS offpeak_aqi\n"
+               "       AVG(CASE WHEN EXTRACT(HOUR FROM time) NOT IN (7,8,9,17,18,19) THEN aqi END) AS offpeak_aqi,\n"
+               "       AVG(aqi) AS avg_aqi\n"
                "FROM air_quality_metrics\n"
                f"WHERE time > '{hours_ago(24*7)}' AND time <= '{now.isoformat()}'\n"
                "GROUP BY 1 ORDER BY rush_aqi DESC LIMIT 8")
@@ -155,8 +156,8 @@ def _plan(question: str, store) -> dict:
         return {"intent": "compare_regions", "sql": sql, "tables": ["air_quality_metrics", "neighborhoods"]}
 
     if re.search(r"transit|bus|tram", q) and re.search(r"delay|late|worst|route", q):
-        sql = ("SELECT route_id, AVG(delay_minutes) AS avg_delay_min, AVG(occupancy_percentage) AS avg_occupancy,\n"
-               "       AVG(speed_kmh) AS avg_speed\n"
+        sql = ("SELECT route_id, AVG(avg_delay_minutes) AS avg_delay_min, AVG(avg_occupancy) AS avg_occupancy,\n"
+               "       AVG(avg_speed_kmh) AS avg_speed\n"
                "FROM transit_hourly\n"
                f"WHERE bucket > '{hours_ago(24)}' AND bucket <= '{now.isoformat()}'\n"
                "GROUP BY 1 ORDER BY avg_delay_min DESC LIMIT 6")
@@ -165,7 +166,7 @@ def _plan(question: str, store) -> dict:
     if re.search(r"(together|simultaneously|both).*(increas|rising)|multiple.*risk|congestion and pollution", q) or \
        re.search(r"increasing together", q):
         sql = ("SELECT neighborhood_id, time_bucket('1 day', time) AS day,\n"
-               "       AVG(aqi) AS avg_aqi\nFROM air_hourly GROUP BY 1,2 ORDER BY 1,2 LIMIT 200")
+               "       AVG(aqi) AS avg_aqi\nFROM air_quality_metrics GROUP BY 1,2 ORDER BY 1,2 LIMIT 200")
         return {"intent": "co_rising", "sql": sql, "tables": ["traffic_hourly", "air_hourly"]}
 
     if re.search(r"compar|versus|vs\.?|last (week|month)|yesterday|seven days|same day", q):
@@ -177,16 +178,16 @@ def _plan(question: str, store) -> dict:
                 "tables": ["traffic_metrics", "air_quality_metrics", "energy_metrics", "transit_metrics"]}
 
     if re.search(r"air|aqi|pollut|pm2|pm10|no2", q):
-        sql = ("SELECT neighborhood_id, AVG(aqi) AS avg_aqi, AVG(pm25) AS avg_pm25, AVG(no2) AS avg_no2\n"
+        sql = ("SELECT neighborhood_id, AVG(avg_aqi) AS avg_aqi, AVG(avg_pm25) AS avg_pm25, AVG(avg_no2) AS avg_no2\n"
                "FROM air_hourly\n"
                f"WHERE bucket > '{hours_ago(24)}' AND bucket <= '{now.isoformat()}'\n"
                "GROUP BY 1 ORDER BY avg_aqi DESC LIMIT 8")
         return {"intent": "aqi_rank", "sql": sql, "tables": ["air_hourly", "air_quality_metrics"]}
 
     if re.search(r"congestion|traffic|congested", q):
-        sql = ("SELECT neighborhood_id, AVG(congestion_index) AS avg_congestion, AVG(average_speed) AS avg_speed\n"
+        sql = ("SELECT neighborhood_id, AVG(avg_congestion) AS avg_congestion, AVG(avg_speed) AS avg_speed\n"
                "FROM traffic_hourly\n"
-               f"WHERE bucket > '{hours_ago(1)}' AND bucket <= '{now.isoformat()}'\n"
+               f"WHERE bucket > '{hours_ago(3)}' AND bucket <= '{now.isoformat()}'\n"
                "GROUP BY 1 ORDER BY avg_congestion DESC LIMIT 8")
         return {"intent": "congestion_rank", "sql": sql, "tables": ["traffic_hourly", "traffic_metrics"]}
 
@@ -232,17 +233,29 @@ def _evidence(intent: str, store, params: dict | None = None):
         rain_by_nbr: dict[str, list] = {}
         wx = [r for r in T["weather"] if now - timedelta(days=30) < r["time"] <= now]
         tr = [r for r in T["traffic"] if now - timedelta(days=30) < r["time"] <= now]
-        tr_by = {(r["time"], r["neighborhood_id"]): r for r in tr}
+        tr_agg: dict = {}
+        for r in tr:
+            tr_agg.setdefault((r["time"], r["neighborhood_id"]), []).append(r)
         pairs = []
         for w in wx:
-            t = tr_by.get((w["time"], w["neighborhood_id"]))
-            if t:
-                pairs.append((w["rainfall_mm"], t["average_speed"], t["congestion_index"], w["neighborhood_id"]))
+            rows_t = tr_agg.get((w["time"], w["neighborhood_id"]))
+            if rows_t:
+                pairs.append((w["rainfall_mm"],
+                              sum(x["average_speed"] for x in rows_t) / len(rows_t),
+                              sum(x["congestion_index"] for x in rows_t) / len(rows_t),
+                              w["neighborhood_id"]))
+        rain_by_nbr: dict[str, list] = {}
+        for w in wx:
+            rain_by_nbr.setdefault(w["neighborhood_id"], []).append(w["rainfall_mm"])
+        wettest = sorted(({"name": NBR[nid]["name"],
+                            "avg_rainfall_mm_h": round(sum(v) / len(v), 2),
+                            "max_rainfall_mm_h": round(max(v), 2)}
+                           for nid, v in rain_by_nbr.items()),
+                          key=lambda x: x["avg_rainfall_mm_h"], reverse=True)
         ev = {"hours_analyzed": len(hrs),
               "corr_rain_speed": _corr([p[0] for p in pairs], [p[1] for p in pairs]),
               "corr_rain_congestion": _corr([p[0] for p in pairs], [p[2] for p in pairs]),
-              "wettest_neighborhoods": _fmt_rows(sorted(store.neighborhood_latest(now), key=lambda x: x["flood_risk"] or 0, reverse=True),
-                                                 ["name", "flood_risk", "water_level_m", "rainfall_mm"])}
+              "wettest_neighborhoods": wettest}
         # avg speed in wet vs dry hours (wet = top-quartile rainfall hours, min 1 mm/h)
         rains_sorted = sorted(p[0] for p in pairs)
         wet_cut = max(1.0, rains_sorted[int(len(rains_sorted) * 0.75)]) if rains_sorted else 1.0
@@ -319,7 +332,8 @@ def _evidence(intent: str, store, params: dict | None = None):
                          "aqi_trend_per_day": round(_slope(xs, aqi_series) * 24, 2),
                          "corr_congestion_aqi": _corr(cong_series, aqi_series),
                          "latest_congestion": round(cong_series[-1], 3) if cong_series else None,
-                         "latest_aqi": aqi_series[-1] if aqi_series else None})
+                         "latest_aqi": aqi_series[-1] if aqi_series else None,
+                         "note": None if cong_series else "no traffic observations mapped to this neighborhood"})
         return rows, rows
 
     if intent == "period_compare":
@@ -378,7 +392,7 @@ def _narrative(intent: str, ev, store, question: str):
                 "Descriptive correlation from persisted hourly data; not a causal attribution.")
     if intent == "rain_traffic":
         return (f"In wet hours (at least {ev.get('wet_threshold_mm_h')} mm/h rainfall) average speed was **{ev.get('avg_speed_wet_h')} km/h** vs **{ev.get('avg_speed_dry_h')} km/h** in dry hours over the last 30 days.",
-                [f"Rain↔speed correlation r={ev.get('corr_rain_speed')}; rain↔congestion r={ev.get('corr_rain_congestion')}. Highest flood-risk indicator: {ev['wettest_neighborhoods'][0]['name'] if ev.get('wettest_neighborhoods') else '—'}."],
+                [f"Rain↔speed correlation r={ev.get('corr_rain_speed')}; rain↔congestion r={ev.get('corr_rain_congestion')}. Wettest neighborhood (30d mean rainfall): {ev['wettest_neighborhoods'][0]['name'] if ev.get('wettest_neighborhoods') else '—'}."],
                 ["Pre-position crews on Riverbend / Lakeview low-lying roads when rain ≥ 8 mm/h is forecast.",
                  "Run a Heavy Rainfall scenario in the Scenario Lab to quantify disruption."],
                 "Flood risk is an indicator (rain × low-lying factor), not a hydraulic prediction.")
