@@ -7,7 +7,7 @@
 | `database/migrations/001_init.sql` | Extensions, all tables (below), FKs/indexes, hypertable creation (guarded) |
 | `database/continuous_aggregates/002_continuous_aggregates.sql` | `traffic_5min`, `traffic_hourly`, `air_hourly`, `weather_hourly`, `energy_hourly`, `transit_hourly` + refresh policies + 90-day raw retention on `traffic_metrics` (guarded) |
 
-Apply manually: `psql "$DATABASE_URL" -f 001_init.sql` then `…002…sql`, or let the backend apply them on first connect (`PostgresStore._connect_and_seed`). Guards make both files safe on plain PostgreSQL (Tiger service without the time-series addon): hypertable/CAGG blocks are wrapped in extension checks + exception notices.
+Apply manually: `psql "$DATABASE_URL" -f 001_init.sql` then `…002…sql`, or let the backend apply them on first connect (`PostgresStore._connect_and_seed`). **Verified on Tiger (TimescaleDB 2.32.2 / PG 18.7):** hypertables are created by the backend in a separate transaction after 001 commits — Timescale 2.32/PG18 rejects `create_hypertable()` in the same transaction as `CREATE TABLE` (this was found and fixed during live verification; an earlier DO-block version silently swallowed the error). `simulation_results` stays a regular table (surrogate PK). Guards make both files safe on plain PostgreSQL (Tiger service without the time-series addon).
 
 ## Tables
 
