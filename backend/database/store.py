@@ -429,6 +429,20 @@ class PostgresStore(LocalStore):
                 self._align_to(mx)
         cur.close()
 
+    def _reconnect(self):
+        import psycopg
+        try:
+            if self.conn:
+                self.conn.close()
+        except Exception:
+            pass
+        self.conn = psycopg.connect(self.database_url, connect_timeout=8)
+        log.info("reconnected to Tiger Cloud (PostgresStore)")
+
+    def _ensure_conn(self):
+        if not self.conn or getattr(self.conn, "closed", True):
+            self._reconnect()
+
     def _seed(self, cur):
         for nid, n in NBR.items():
             cur.execute("INSERT INTO neighborhoods(id,name,population,area_sq_km,center_latitude,center_longitude,risk_profile) "
@@ -471,44 +485,57 @@ class PostgresStore(LocalStore):
     def tick(self, profile: str | None = None, crisis_neighborhoods: set | None = None) -> dict:
         """Advance the simulator AND persist the new hour to Tiger Cloud."""
         result = super().tick(profile=profile, crisis_neighborhoods=crisis_neighborhoods)
-        if self.conn:
-            self._db_lock.acquire()
-            try:
-                cur = self.conn.cursor()
-                now = self.now
-                def batch(sql, rows):
-                    rows = [r for r in rows if r["time"] == now]
-                    if rows:
-                        cur.executemany(sql, rows)
-                batch("INSERT INTO traffic_metrics(time,sensor_id,road_id,neighborhood_id,latitude,longitude,vehicle_count,average_speed,congestion_index,occupancy_percentage,vehicle_type,direction) "
-                      "VALUES (%(time)s,%(sensor_id)s,%(road_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(vehicle_count)s,%(average_speed)s,%(congestion_index)s,%(occupancy_percentage)s,%(vehicle_type)s,%(direction)s) ON CONFLICT DO NOTHING",
-                      self.tables["traffic"])
-                batch("INSERT INTO air_quality_metrics(time,sensor_id,neighborhood_id,latitude,longitude,pm25,pm10,no2,co,o3,aqi,temperature,humidity) "
-                      "VALUES (%(time)s,%(sensor_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(pm25)s,%(pm10)s,%(no2)s,%(co)s,%(o3)s,%(aqi)s,%(temperature)s,%(humidity)s) ON CONFLICT DO NOTHING",
-                      self.tables["air"])
-                batch("INSERT INTO weather_metrics(time,sensor_id,neighborhood_id,latitude,longitude,temperature,humidity,rainfall_mm,wind_speed,wind_direction,pressure,visibility) "
-                      "VALUES (%(time)s,%(sensor_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(temperature)s,%(humidity)s,%(rainfall_mm)s,%(wind_speed)s,%(wind_direction)s,%(pressure)s,%(visibility)s) ON CONFLICT DO NOTHING",
-                      self.tables["weather"])
-                batch("INSERT INTO energy_metrics(time,sensor_id,neighborhood_id,latitude,longitude,consumption_kwh,renewable_generation_kwh,grid_load_percentage,voltage) "
-                      "VALUES (%(time)s,%(sensor_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(consumption_kwh)s,%(renewable_generation_kwh)s,%(grid_load_percentage)s,%(voltage)s) ON CONFLICT DO NOTHING",
-                      self.tables["energy"])
-                batch("INSERT INTO water_level_metrics(time,sensor_id,neighborhood_id,latitude,longitude,level_m,flood_risk) "
-                      "VALUES (%(time)s,%(sensor_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(level_m)s,%(flood_risk)s) ON CONFLICT DO NOTHING",
-                      self.tables["water"])
-                batch("INSERT INTO transit_metrics(time,vehicle_id,route_id,latitude,longitude,passenger_count,delay_minutes,occupancy_percentage,speed_kmh) "
-                      "VALUES (%(time)s,%(vehicle_id)s,%(route_id)s,%(latitude)s,%(longitude)s,%(passenger_count)s,%(delay_minutes)s,%(occupancy_percentage)s,%(speed_kmh)s) ON CONFLICT DO NOTHING",
-                      self.tables["transit"])
-                self.conn.commit()
-                cur.close()
-            except Exception as e:
+        self._db_lock.acquire()
+        try:
+            for attempt in range(2):
                 try:
-                    self.conn.rollback()
-                except Exception:
-                    pass
-                self.errors.append(f"tick persistence failed: {e}")
-                log.warning("tick persistence to Tiger failed: %s", e)
-            finally:
-                self._db_lock.release()
+                    self._ensure_conn()
+                    cur = self.conn.cursor()
+                    now = self.now
+                    def batch(sql, rows):
+                        rows = [r for r in rows if r["time"] == now]
+                        if rows:
+                            cur.executemany(sql, rows)
+                    batch("INSERT INTO traffic_metrics(time,sensor_id,road_id,neighborhood_id,latitude,longitude,vehicle_count,average_speed,congestion_index,occupancy_percentage,vehicle_type,direction) "
+                          "VALUES (%(time)s,%(sensor_id)s,%(road_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(vehicle_count)s,%(average_speed)s,%(congestion_index)s,%(occupancy_percentage)s,%(vehicle_type)s,%(direction)s) ON CONFLICT DO NOTHING",
+                          self.tables["traffic"])
+                    batch("INSERT INTO air_quality_metrics(time,sensor_id,neighborhood_id,latitude,longitude,pm25,pm10,no2,co,o3,aqi,temperature,humidity) "
+                          "VALUES (%(time)s,%(sensor_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(pm25)s,%(pm10)s,%(no2)s,%(co)s,%(o3)s,%(aqi)s,%(temperature)s,%(humidity)s) ON CONFLICT DO NOTHING",
+                          self.tables["air"])
+                    batch("INSERT INTO weather_metrics(time,sensor_id,neighborhood_id,latitude,longitude,temperature,humidity,rainfall_mm,wind_speed,wind_direction,pressure,visibility) "
+                          "VALUES (%(time)s,%(sensor_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(temperature)s,%(humidity)s,%(rainfall_mm)s,%(wind_speed)s,%(wind_direction)s,%(pressure)s,%(visibility)s) ON CONFLICT DO NOTHING",
+                          self.tables["weather"])
+                    batch("INSERT INTO energy_metrics(time,sensor_id,neighborhood_id,latitude,longitude,consumption_kwh,renewable_generation_kwh,grid_load_percentage,voltage) "
+                          "VALUES (%(time)s,%(sensor_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(consumption_kwh)s,%(renewable_generation_kwh)s,%(grid_load_percentage)s,%(voltage)s) ON CONFLICT DO NOTHING",
+                          self.tables["energy"])
+                    batch("INSERT INTO water_level_metrics(time,sensor_id,neighborhood_id,latitude,longitude,level_m,flood_risk) "
+                          "VALUES (%(time)s,%(sensor_id)s,%(neighborhood_id)s,%(latitude)s,%(longitude)s,%(level_m)s,%(flood_risk)s) ON CONFLICT DO NOTHING",
+                          self.tables["water"])
+                    batch("INSERT INTO transit_metrics(time,vehicle_id,route_id,latitude,longitude,passenger_count,delay_minutes,occupancy_percentage,speed_kmh) "
+                          "VALUES (%(time)s,%(vehicle_id)s,%(route_id)s,%(latitude)s,%(longitude)s,%(passenger_count)s,%(delay_minutes)s,%(occupancy_percentage)s,%(speed_kmh)s) ON CONFLICT DO NOTHING",
+                          self.tables["transit"])
+                    self.conn.commit()
+                    cur.close()
+                    break
+                except Exception as e:
+                    try:
+                        if self.conn:
+                            self.conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        if self.conn:
+                            self.conn.close()
+                    except Exception:
+                        pass
+                    self.conn = None
+                    if attempt == 0:
+                        log.warning("tick persistence failed (%s); reconnecting and retrying once", e)
+                    else:
+                        self.errors.append(f"tick persistence failed: {e}")
+                        log.warning("tick persistence to Tiger failed: %s", e)
+        finally:
+            self._db_lock.release()
         return result
 
     def execute_readonly(self, sql: str, params: tuple = ()) -> list[dict]:
@@ -525,12 +552,19 @@ class PostgresStore(LocalStore):
             new_params.append(params[int(m.group(1)) - 1])
             return "%s"
         sql2 = re.sub(r"\$(\d+)", _sub, sql)
-        with psycopg.connect(self.database_url, connect_timeout=10) as conn:
-            conn.read_only = True
-            with conn.cursor() as cur:
-                cur.execute(sql2, tuple(new_params))
-                cols = [d.name for d in cur.description] if cur.description else []
-                return [dict(zip(cols, r)) for r in cur.fetchall()]
+        last = None
+        for attempt in range(2):
+            try:
+                with psycopg.connect(self.database_url, connect_timeout=10) as conn:
+                    conn.read_only = True
+                    with conn.cursor() as cur:
+                        cur.execute(sql2, tuple(new_params))
+                        cols = [d.name for d in cur.description] if cur.description else []
+                        return [dict(zip(cols, r)) for r in cur.fetchall()]
+            except Exception as e:
+                last = e
+                log.warning("execute_readonly attempt %d failed: %s", attempt + 1, e)
+        raise last
 
     def kpis(self, hours: float = 1, at: datetime | None = None) -> dict:
         try:
@@ -559,7 +593,9 @@ class PostgresStore(LocalStore):
                          "time": end.isoformat(), "mode": self.mode, "source": "tiger-cloud-sql"})
             return base
         except Exception as e:
+            log.warning("kpis SQL failed, serving cache: %s", e)
             self.errors.append(f"kpis SQL failed, serving cache: {e}")
+            del self.errors[:-50]
             return {**super().kpis(hours, at), "source": "cache-after-sql-error", "mode": self.mode}
 
 def _json(obj):
