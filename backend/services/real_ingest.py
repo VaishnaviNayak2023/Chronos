@@ -107,7 +107,7 @@ def source_summary(store) -> dict:
     try:
         latest = store.execute_readonly(
             "SELECT time, sensor_id, neighborhood_id, temperature, humidity, rainfall_mm, source "
-            "FROM weather_metrics WHERE source = %s ORDER BY time DESC LIMIT 10", (SOURCE_LABEL,))
+            "FROM weather_metrics WHERE source = $1 ORDER BY time DESC LIMIT 10", (SOURCE_LABEL,))
         latest = [{**r, "time": str(r["time"])} for r in latest]
     except Exception as e:
         latest = [{"error": str(e)}]

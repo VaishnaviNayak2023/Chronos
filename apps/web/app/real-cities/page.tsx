@@ -1,13 +1,13 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { Search, RefreshCw, Database, MapPin, Wind, Droplets, Thermometer, Gauge, Navigation } from "lucide-react";
+import { Search, RefreshCw, Database, MapPin, Wind, Droplets, Thermometer, Gauge, Navigation, Bus } from "lucide-react";
 import { apiGet, apiPost, fmt, fmtInt, fmtTime, aqiColor, aqiLabel } from "@/lib/api";
 import { Card, PanelTitle, Badge } from "@/components/ui";
 
 type CityEntry = {
   id: string; name: string; country?: string; state?: string | null;
   population?: number | null; source: string; has_neighborhoods?: boolean;
-  lat?: number; lng?: number; neighborhood_count?: number;
+  tier?: string; lat?: number; lng?: number; neighborhood_count?: number;
 };
 
 function AqiBadge({ aqi }: { aqi: number | null | undefined }) {
@@ -71,9 +71,16 @@ export default function RealCitiesPage() {
   function fmtResult(kind: string, r: any): string {
     if (kind === "ingest") return `Ingested into Tiger Cloud: +${r.inserted_weather} weather, +${r.inserted_air} air rows · source ${r.source} · ${fmtTime(r.ingested_at)}`;
     if (kind === "roads") return `OpenStreetMap roads within ${fmtInt(r.radius_m)} m: ${fmtInt(r.count)} ways. Top: ${((r.roads || []).slice(0, 8).map((x: any) => x.name || x.highway_type).join(", ") || "—")}`;
+    if (kind === "gtfs") return `BMTC GTFS scheduled transit ingested: +${fmtInt(r.inserted)} rows for ${r.service_date} (source gtfs-scheduled${r.counts?.truncated_at_max_rows ? `; capped at ${fmtInt(r.attempted)} of ${fmtInt(r.counts.stop_times_active_seen)} scheduled stop-times that day` : ""}; schedules, not live positions)`;
     if (kind === "stations") {
       if (!r.available) return `Ground stations unavailable: ${r.reason}`;
-      return `OpenAQ ground stations (${r.count}): ${(r.stations || []).slice(0, 5).map((s: any) => `${s.name} — PM2.5 ${s.latest?.pm25?.value ?? "—"} (AQI ${s.aqi ?? "—"})`).join(" · ")}`;
+      return `OpenAQ ground stations (${r.count}): ${(r.stations || []).slice(0, 5).map((s: any) => {
+        const parts = [`PM2.5 ${s.latest?.pm25?.value ?? "—"} (AQI ${s.aqi ?? "—"})`];
+        if (s.latest?.pm10?.value != null) parts.push(`PM10 ${s.latest.pm10.value}`);
+        if (s.latest?.no2?.value != null) parts.push(`NO₂ ${s.latest.no2.value}`);
+        if (s.latest?.o3?.value != null) parts.push(`O₃ ${s.latest.o3.value}`);
+        return `${s.name} — ${parts.join(" · ")}`;
+      }).join(" · ")}`;
     }
     return JSON.stringify(r).slice(0, 300);
   }
@@ -94,16 +101,20 @@ export default function RealCitiesPage() {
           <MapPin size={18} className="text-cyan-300" /> Real Cities — Live Snapshots
         </h2>
         <p className="text-[12px] text-slate-500">
-          Real weather &amp; air quality (Open-Meteo, live, no key) for curated cities and 5,000+ Indian towns (GeoNames registry).
-          Snapshot points are neighbourhoods for curated cities, town centre for registry cities — labelled, never disguised as simulation.
+          Real weather &amp; air quality (Open-Meteo, live, no key) for curated cities and 5,000+ Indian towns plus ~540k villages/small places (GeoNames registry).
+          Snapshot points are neighbourhoods for curated cities, town centre for registry places — labelled, never disguised as simulation.
         </p>
       </div>
 
       <div className="flex flex-wrap gap-1.5">
         <Badge tone="green">LIVE · open-meteo</Badge>
         <Badge tone="cyan">India registry · GeoNames</Badge>
-        <Badge tone="amber">traffic: needs TOMTOM_API_KEY</Badge>
-        <Badge tone="slate">transit: GTFS per city (preview endpoint)</Badge>
+        {snapshot?.sources?.traffic?.startsWith("tomtom-traffic")
+          ? <Badge tone="green">traffic: TomTom live</Badge>
+          : snapshot
+            ? <Badge tone="amber">traffic: needs TOMTOM_API_KEY</Badge>
+            : <Badge tone="slate">traffic: TomTom when configured</Badge>}
+        <Badge tone="slate">transit: GTFS per city · bundled BMTC Bengaluru</Badge>
       </div>
 
       <Card>
@@ -133,10 +144,10 @@ export default function RealCitiesPage() {
                     {r.name} <span className="text-slate-500">· {r.state || r.country || ""}</span>
                   </span>
                   <span className="block text-[11px] text-slate-500">
-                    pop {fmtInt(r.population)} · {fmt(r.lat, 4)}, {fmt(r.lng, 4)} · id {r.id}
+                    {r.population ? `pop ${fmtInt(r.population)}` : r.tier === "place" ? "village · pop n/a in GeoNames" : "pop n/a"} · {fmt(r.lat, 4)}, {fmt(r.lng, 4)} · id {r.id}
                   </span>
                 </span>
-                <Badge tone={r.source === "curated" ? "cyan" : "slate"}>{r.source === "curated" ? "curated" : "GeoNames"}</Badge>
+                <Badge tone={r.source === "curated" ? "cyan" : "slate"}>{r.source === "curated" ? "curated" : r.tier === "place" ? "village" : "GeoNames"}</Badge>
               </button>
             ))}
             {query.trim().length >= 2 && !searching && results.length === 0 && (
@@ -165,9 +176,26 @@ export default function RealCitiesPage() {
               className="inline-flex items-center gap-1.5 rounded-md border border-[#26314a] bg-[#0b0f1a] px-2.5 py-1.5 text-[12px] text-slate-200 transition hover:border-cyan-800 disabled:opacity-40">
               <Gauge size={13} /> {busy === "stations" ? "Checking stations…" : "Ground stations"}
             </button>
+            {selected.id === "bengaluru" && (
+              <button disabled={busy !== null} onClick={() => act("gtfs", () => apiPost(`/api/real/gtfs/ingest-bundled?city=bengaluru`))}
+                className="inline-flex items-center gap-1.5 rounded-md border border-violet-800 bg-violet-950/60 px-2.5 py-1.5 text-[12px] font-medium text-violet-200 transition hover:bg-violet-900/50 disabled:opacity-40">
+                <Bus size={13} /> {busy === "gtfs" ? "Ingesting BMTC GTFS…" : "Ingest BMTC GTFS schedule"}
+              </button>
+            )}
           </div>
           {msg && <p className="mx-4 mb-3 break-all rounded-md border border-[#26314a] bg-black/30 px-3 py-2 font-mono text-[11px] text-slate-300">{msg}</p>}
           <div className="px-4 pb-4">
+            {snapshot?.traffic_summary && (
+              <p className="pb-2 text-[12px] text-slate-300">
+                TomTom city traffic (derived over {snapshot.traffic_summary.points_reporting} sampled points): mean {fmt(snapshot.traffic_summary.mean_current_speed_kmh, 0)} km/h vs free-flow {fmt(snapshot.traffic_summary.mean_free_flow_speed_kmh, 0)} km/h · slowest near {snapshot.traffic_summary.slowest_point} ({fmt(snapshot.traffic_summary.min_current_speed_kmh, 0)} km/h) · travel-time ratio {fmt(snapshot.traffic_summary.mean_travel_time_ratio, 2)}×{snapshot.traffic_summary.road_closures ? ` · ${snapshot.traffic_summary.road_closures} road closure(s)` : ""}
+              </p>
+            )}
+            {snapshot?.ground_station && (
+              <p className="pb-2 text-[12px] text-emerald-200/90">
+                Measured ground truth — nearest reporting OpenAQ station: {snapshot.ground_station.name} ({snapshot.ground_station.provider || "OpenAQ"}, {fmtInt(snapshot.ground_station.distance_m)} m away): PM2.5 {fmt(snapshot.ground_station.pm25_ugm3)} µg/m³ → AQI {fmt(snapshot.ground_station.aqi, 0)} (EPA){snapshot.ground_station.pm10_ugm3 != null ? ` · PM10 ${fmt(snapshot.ground_station.pm10_ugm3)} µg/m³` : ""}{snapshot.ground_station.no2_ugm3 != null ? ` · NO₂ ${fmt(snapshot.ground_station.no2_ugm3)} µg/m³` : ""} · observed {fmtTime(snapshot.ground_station.observed_utc)} UTC
+              </p>
+            )}
+            {snapshot?.model_note && <p className="pb-3 text-[11px] text-slate-500">{snapshot.model_note}</p>}
             {snapError && <p className="text-[12px] text-red-300">Snapshot failed: {snapError}</p>}
             {snapLoading && <p className="text-[12px] text-slate-400">Fetching live Open-Meteo weather + air quality…</p>}
             {!snapLoading && points.length > 0 && (
@@ -205,7 +233,7 @@ export default function RealCitiesPage() {
             )}
             {snapshot?.sources && (
               <p className="pt-3 text-[11px] text-slate-500">
-                Sources — weather/air: {snapshot.sources.weather_air} · traffic: {snapshot.sources.traffic} · transit: {snapshot.sources.transit}
+                Sources — weather/air: {snapshot.sources.weather_air} · ground air: {snapshot.sources.ground_air} · traffic: {snapshot.sources.traffic} · transit: {snapshot.sources.transit}
               </p>
             )}
           </div>

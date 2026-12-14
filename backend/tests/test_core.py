@@ -13,7 +13,7 @@ from database.store import LocalStore
 from agents.sqlguard import validate_sql, ensure_limit
 from agents.agent import _evidence, _llm_narrative
 from services.realdata import search_cities, _cache_put, _cache_get, _simplify_points, fetch_stations
-from services.gtfs import parse_gtfs_zip
+from services.gtfs import parse_gtfs_zip, expand_schedule, BUNDLED_FEEDS
 
 STORE = LocalStore(seed=42, days=2)
 
@@ -119,6 +119,50 @@ def test_gtfs_preview_rejects_garbage():
         raise AssertionError("expected ValueError")
     except ValueError:
         pass
+
+def _schedulable_gtfs():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("agency.txt", "agency_id,agency_name,agency_timezone\nBMTC,BMTC,Asia/Kolkata\n")
+        z.writestr("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,Alpha,12.9700,77.5900\nS2,Beta,12.9800,77.5900\n")
+        z.writestr("routes.txt", "route_id,route_short_name,route_long_name,route_type\nR1,27,Alpha-Beta,3\n")
+        z.writestr("calendar.txt", "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nWKDY,1,1,1,1,1,0,0,20261201,20261231\n")
+        z.writestr("trips.txt", "route_id,service_id,trip_id\nR1,WKDY,T1\nR1,WKDY,T2\n")
+        z.writestr("stop_times.txt",
+                   "trip_id,arrival_time,stop_id,stop_sequence\n"
+                   "T1,08:00:00,S1,1\nT1,08:05:00,S2,2\n"
+                   "T2,25:10:00,S1,1\n")
+    return buf.getvalue()
+
+def test_gtfs_expand_schedule_weekday_and_after_midnight():
+    from datetime import datetime, timezone
+    out = expand_schedule(_schedulable_gtfs(), service_date="20261207")  # Monday
+    assert out["source"] == "gtfs-scheduled"
+    assert out["service_date"] == "2026-12-07"
+    assert out["counts"]["trips_active"] == 2
+    rows = {(r["vehicle_id"], r["latitude"]): r for r in out["rows"]}
+    t1_first = rows[("T1", 12.97)]
+    # 08:00 IST == 02:30 UTC
+    assert t1_first["time"] == datetime(2026, 12, 7, 2, 30, tzinfo=timezone.utc)
+    assert t1_first["speed_kmh"] is None  # first stop of trip
+    assert t1_first["passenger_count"] is None and t1_first["delay_minutes"] == 0
+    t1_second = rows[("T1", 12.98)]
+    # 1.112 km in 5 min ~= 13.3 km/h derived speed
+    assert t1_second["speed_kmh"] is not None and 10.0 < t1_second["speed_kmh"] < 16.0
+    t2 = rows[("T2", 12.97)]
+    # GTFS 25:10 on service date Dec 7 == Dec 8 01:10 IST == Dec 7 19:40 UTC
+    assert t2["time"] == datetime(2026, 12, 7, 19, 40, tzinfo=timezone.utc)
+
+def test_gtfs_expand_schedule_rejects_inactive_date():
+    try:
+        expand_schedule(_schedulable_gtfs(), service_date="20261206")  # Sunday, no service
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+
+def test_gtfs_bundled_feeds_registry():
+    assert "bengaluru" in BUNDLED_FEEDS
+    assert BUNDLED_FEEDS["bengaluru"]["url"].endswith("bmtc.zip")
 
 # ---------------------------------------------------------------- LLM narrative gating
 def test_llm_narrative_no_key_falls_back(monkeypatch):

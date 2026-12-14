@@ -21,9 +21,10 @@ from agents.agent import investigate, SUGGESTED_QUESTIONS
 from agents.mcp_client import get_mcp_client
 from services.reports import build_report, pdf_bytes
 from services.realdata import (list_cities, search_cities, fetch_snapshot, fetch_osm_roads,
-                               fetch_stations, CITIES, load_registry)
+                               fetch_stations, CITIES, load_registry, load_places)
 from services.real_ingest import ingest_snapshot, source_summary
-from services.gtfs import parse_gtfs_zip
+from services.gtfs import (parse_gtfs_zip, expand_schedule, ingest_rows,
+                          download_bundled_feed, BUNDLED_FEEDS)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("chronos")
@@ -79,23 +80,32 @@ def real_snapshot(city: str | None = Query(None), lat: float | None = Query(None
     except ValueError as e:
         return JSONResponse(status_code=400, content={"detail": str(e)})
 
+def _registry_lookup(city: str | None):
+    for reg in load_registry():
+        if reg["id"] == city:
+            return reg
+    for reg in load_places():
+        if reg["id"] == city:
+            return reg
+    return None
+
 def _resolve_center(city: str | None, lat, lng):
     if lat is not None and lng is not None:
         return float(lat), float(lng)
     if city in CITIES:
         c = CITIES[city]["center"]
         return c["lat"], c["lng"]
-    for reg in load_registry():
-        if reg["id"] == city:
-            return reg["lat"], reg["lng"]
+    reg = _registry_lookup(city)
+    if reg:
+        return reg["lat"], reg["lng"]
     raise ValueError(f"unknown city '{city}'; pass lat+lng or a curated/registry city id")
 
 def _resolve_city_name(city: str) -> str:
     if city in CITIES:
         return CITIES[city]["name"]
-    for reg in load_registry():
-        if reg["id"] == city:
-            return reg["name"]
+    reg = _registry_lookup(city)
+    if reg:
+        return reg["name"]
     return city
 
 @app.post("/api/real/ingest")
@@ -145,6 +155,49 @@ async def gtfs_preview(file: UploadFile = File(...)):
         return _jsonable(parse_gtfs_zip(data))
     except ValueError as e:
         return JSONResponse(status_code=400, content={"detail": str(e)})
+
+def _gtfs_ingest_result(expanded: dict) -> dict:
+    url = getattr(store, "database_url", None)
+    if not url:
+        return {"error": "GTFS ingestion needs the Tiger/Postgres store (set DATABASE_URL)"}
+    res = ingest_rows(url, expanded.pop("rows"))
+    return {"service_date": expanded["service_date"], "agency_timezone": expanded["agency_timezone"],
+            "counts": expanded["counts"], **res, "note": expanded["note"]}
+
+@app.get("/api/real/gtfs/feeds")
+def gtfs_feeds():
+    return _jsonable({"feeds": [{"id": cid, **meta} for cid, meta in BUNDLED_FEEDS.items()],
+                      "note": "Bundled real static GTFS feeds, downloadable per curated city. "
+                              "Ingestion expands one service date of scheduled times into "
+                              "transit_metrics (source gtfs-scheduled) — schedules, not live positions."})
+
+@app.post("/api/real/gtfs/ingest")
+async def gtfs_ingest(file: UploadFile = File(...), date: str | None = Query(None),
+                      max_rows: int = Query(400000)):
+    try:
+        data = await file.read()
+        expanded = expand_schedule(data, service_date=date, max_rows=max_rows)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    out = _gtfs_ingest_result(expanded)
+    if "error" in out:
+        return JSONResponse(status_code=400, content={"detail": out["error"]})
+    return _jsonable(out)
+
+@app.post("/api/real/gtfs/ingest-bundled")
+def gtfs_ingest_bundled(city: str = Query("bengaluru"), date: str | None = Query(None),
+                        max_rows: int = Query(400000)):
+    try:
+        data = download_bundled_feed(city)
+        expanded = expand_schedule(data, service_date=date, max_rows=max_rows)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    except RuntimeError as e:
+        return JSONResponse(status_code=502, content={"detail": str(e)})
+    out = _gtfs_ingest_result(expanded)
+    if "error" in out:
+        return JSONResponse(status_code=400, content={"detail": out["error"]})
+    return _jsonable({**out, "feed": BUNDLED_FEEDS[city]["name"], "feed_license": BUNDLED_FEEDS[city]["license"]})
 
 # ---------------------------------------------------------------- status
 @app.get("/api/health")

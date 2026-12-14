@@ -16,20 +16,29 @@ REAL places through the same snapshot shape:
   REAL_SNAPSHOT_TTL_S seconds (default 1800) to respect free-tier limits.
   AQI uses the same US EPA PM2.5 breakpoints as the simulation engine.
 * Traffic speed: TomTom Traffic Flow API, only when TOMTOM_API_KEY is set;
-  otherwise reported unavailable (never faked).
-* Transit: needs a per-city GTFS feed — not wired yet; reported as such.
+  otherwise reported unavailable (never faked). Snapshots add a derived
+  city traffic summary over the sampled points. (TomTom Incidents returns
+  404 on this key — a different product entitlement — so no incident layer
+  is claimed.)
+* Ground truth: nearest OpenAQ reporting station with measured PM2.5 within
+  25 km of the center point is fused into the snapshot (`ground_station`)
+  when coverage exists; otherwise the payload says modelled-only.
+* Transit: bundled per-city static GTFS feeds (BMTC Bengaluru) expand into
+  scheduled transit_metrics rows (source `gtfs-scheduled`) via
+  services/gtfs.py — schedules, not live positions.
 
 Snapshots are labelled with real source + fetch time and a per-point
 `cached` flag. They are NOT persisted into the simulation hypertables
 (those stay simulation-labelled).
 """
 from __future__ import annotations
-import json, logging, os, threading, time
+import gzip, json, logging, os, re, threading, time
 from datetime import datetime, timezone
 
 import httpx
 
 from simulation.engine import aqi_from_pm25
+from services.gtfs import BUNDLED_FEEDS
 
 log = logging.getLogger("chronos.realdata")
 
@@ -128,7 +137,82 @@ def load_registry() -> list[dict]:
 
 def registry_info() -> dict:
     load_registry()
-    return dict(_REGISTRY_META)
+    info = dict(_REGISTRY_META)
+    info["towns_count"] = len(_REGISTRY) if _REGISTRY is not None else 0
+    info["places_count"] = len(load_places())
+    info["places_source"] = _PLACES_META.get("source")
+    return info
+
+# ---------------------------------------------------------- India places (villages tier)
+# GeoNames populated places below town tier (villages/small settlements, any
+# population incl. 0): backend/data/india_places.json, built by the same
+# importer. Searchable after towns; Census 2011 counted 640,955 villages —
+# GeoNames coverage of them is partial (labelled honestly in payloads).
+_PLACES: list[dict] | None = None
+_PLACES_META: dict = {}
+_PLACES_BY_ID: dict | None = None
+_PLACES_INDEX: list | None = None
+
+def _places_path() -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.normpath(os.path.join(here, "..", "data", "india_places.tsv.gz"))
+
+def load_places() -> list[dict]:
+    global _PLACES, _PLACES_META
+    if _PLACES is not None:
+        return _PLACES
+    with _REG_LOCK:
+        if _PLACES is not None:
+            return _PLACES
+        path = _places_path()
+        if os.path.exists(path):
+            try:
+                places: list[dict] = []
+                meta: dict = {}
+                with gzip.open(path, "rt", encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("#"):
+                            m = re.search(r"generated_at=(\S+)", line)
+                            if m:
+                                meta["generated_at"] = m.group(1)
+                            continue
+                        parts = line.rstrip("\n").split("\t")
+                        if len(parts) < 7:
+                            continue
+                        try:
+                            lat, lng, pop = float(parts[4]), float(parts[5]), int(parts[6] or 0)
+                        except ValueError:
+                            continue
+                        places.append({"id": parts[0], "name": parts[1], "asciiname": parts[2],
+                                       "state": parts[3], "lat": lat, "lng": lng,
+                                       "population": pop, "tier": "place",
+                                       "name_lower": parts[1].lower()})
+                _PLACES = places
+                meta["source"] = ("GeoNames IN.zip villages/small populated places "
+                                  "(india_places.tsv.gz; partial Census village coverage)")
+                meta["count"] = len(places)
+                _PLACES_META = meta
+                log.info("India places registry loaded: %s places", len(_PLACES))
+            except Exception as e:
+                log.warning("India places registry failed to load (%s): %s", path, e)
+                _PLACES, _PLACES_META = [], {}
+        else:
+            _PLACES = []
+        return _PLACES
+
+def _places_by_id() -> dict[str, dict]:
+    global _PLACES_BY_ID
+    if _PLACES_BY_ID is None:
+        _PLACES_BY_ID = {p["id"]: p for p in load_places()}
+    return _PLACES_BY_ID
+
+def _places_index() -> list:
+    """Pre-lowercased (name, asciiname, entry) tuples for fast linear search."""
+    global _PLACES_INDEX
+    if _PLACES_INDEX is None:
+        _PLACES_INDEX = [(p["name_lower"], (p.get("asciiname") or "").lower(), p)
+                         for p in load_places()]
+    return _PLACES_INDEX
 
 def _by_id() -> dict[str, dict]:
     return {c["id"]: c for c in load_registry()}
@@ -141,6 +225,7 @@ def _curated_entry(cid: str, c: dict) -> dict:
 def _registry_entry(c: dict) -> dict:
     return {"id": c["id"], "name": c["name"], "country": "India", "state": c.get("state"),
             "lat": c["lat"], "lng": c["lng"], "population": c.get("population", 0),
+            "tier": c.get("tier", "town"),
             "source": "geonames-registry", "has_neighborhoods": False}
 
 def _score(query: str, entry: dict, names: list[str]) -> int | None:
@@ -176,6 +261,25 @@ def search_cities(q: str = "", limit: int = 20, offset: int = 0) -> dict:
             s = _score(q, e, [c["name"], c.get("asciiname", "")] + list(c.get("aliases") or []))
         if s is not None:
             scored.append((s, -(c.get("population") or 0), e))
+    if q:
+        # Villages/small places rank after towns (score +5 tier penalty) but
+        # remain fully searchable and snapshot-able by id. Tight loop over
+        # the pre-lowercased name index (hundreds of thousands of places).
+        ql = q.lower()
+        for nl, al, c in _places_index():
+            if nl == ql:
+                s = 0
+            elif nl.startswith(ql) or al.startswith(ql):
+                s = 1
+            elif ql in nl:
+                s = 2
+            elif al and ql in al:
+                s = 3
+            else:
+                continue
+            e = _registry_entry(c)
+            e["source"] = "geonames-place"
+            scored.append((s + 5, -(c.get("population") or 0), e))
     scored.sort(key=lambda t: (t[0], t[1], t[2]["name"].lower()))
     total = len(scored)
     return {"query": q, "total": total, "limit": limit, "offset": offset,
@@ -276,23 +380,42 @@ def _simplify_points(pts: list, max_pts: int = 14) -> list:
     step = (len(pts) - 1) / (max_pts - 1)
     return [pts[round(i * step)] for i in range(max_pts)]
 
+_ROADS_CACHE: dict[tuple, tuple[float, dict]] = {}
+
 def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 150) -> dict:
-    """Real road geometry around a point from OpenStreetMap (Overpass API)."""
+    """Real road geometry around a point from OpenStreetMap (Overpass API).
+
+    Public Overpass instances are slow/flaky (429/504 under load), so this
+    tries the primary host, backs off, retries, then falls back to a mirror
+    instance; successful results are cached for 1h per center/radius.
+    """
     radius_m = max(200, min(int(radius_m or 3000), 20000))
     limit = max(1, min(int(limit or 150), 500))
+    key = (round(float(lat), 3), round(float(lng), 3), radius_m, limit)
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = _ROADS_CACHE.get(key)
+        if hit and hit[0] > now:
+            return {**hit[1], "cached": True}
     query = (f'[out:json][timeout:60];way["highway"](around:{radius_m},{lat},{lng});out geom 400;')
+    hosts = ["https://overpass-api.de/api/interpreter",
+             "https://overpass.openstreetmap.fr/api/interpreter",
+             "https://overpass-api.de/api/interpreter"]
     last_err = None
-    for attempt in range(2):  # public Overpass is slow/flaky; one retry before giving up
+    payload = None
+    for attempt, url in enumerate(hosts):
+        if attempt:
+            time.sleep(5 if attempt == 1 else 20)  # backoff for capacity-limited instances
         try:
             with httpx.Client(timeout=90, headers={"User-Agent": "chronos-realdata/1.0"}) as client:
-                r = client.post("https://overpass-api.de/api/interpreter",
-                                data={"data": query})
+                r = client.post(url, data={"data": query})
                 r.raise_for_status()
                 payload = r.json()
             break
         except Exception as e:
             last_err = e
             payload = None
+            log.warning("Overpass attempt %d (%s) failed: %s", attempt + 1, url, e)
     if payload is None:
         raise RuntimeError(f"OpenStreetMap Overpass request failed after retry: {last_err}")
     roads = []
@@ -305,8 +428,11 @@ def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 1
         roads.append({"name": tags.get("name"), "highway_type": tags.get("highway"),
                       "points": pts})
     roads.sort(key=lambda r: (r["name"] is None, -len(r["points"])))
-    return {"source": "openstreetmap-overpass", "center": {"lat": lat, "lng": lng},
-            "radius_m": radius_m, "count": len(roads), "roads": roads[:limit]}
+    result = {"source": "openstreetmap-overpass", "center": {"lat": lat, "lng": lng},
+              "radius_m": radius_m, "count": len(roads), "roads": roads[:limit], "cached": False}
+    with _CACHE_LOCK:
+        _ROADS_CACHE[key] = (now + 3600, result)
+    return result
 
 def _stations_center(city_name: str, lat, lng):
     if lat is not None and lng is not None:
@@ -323,6 +449,10 @@ def _stations_center(city_name: str, lat, lng):
     matches = [r for r in load_registry()
                if r["name"].lower() == (city_name or "").lower()
                or (r.get("asciiname") or "").lower() == (city_name or "").lower()]
+    if not matches:
+        matches = [r for r in load_places()
+                   if r["name"].lower() == (city_name or "").lower()
+                   or (r.get("asciiname") or "").lower() == (city_name or "").lower()]
     if matches:
         best = max(matches, key=lambda r: r.get("population") or 0)
         return best["lat"], best["lng"]
@@ -429,8 +559,99 @@ def _resolve(city_id: str | None, lat, lng, name):
     if reg:
         return city_id, reg["name"], "India", reg.get("state"), \
             [_n(reg["id"], reg["name"], reg["lat"], reg["lng"])], "registry-center"
+    pl = _places_by_id().get(city_id)
+    if pl:
+        return city_id, pl["name"], "India", pl.get("state"), \
+            [_n(pl["id"], pl["name"], pl["lat"], pl["lng"])], "registry-place-center"
     raise ValueError(f"unknown city '{city_id}'; curated: {sorted(CITIES)}; "
-                     f"India registry: {len(load_registry())} cities (search via /api/cities?q=...)")
+                     f"India registry: {len(load_registry())} towns + {len(load_places())} places (search via /api/cities?q=...)")
+
+_STATION_CACHE: dict[tuple, tuple[float, dict | None]] = {}
+
+def _nearest_ground_station(city_name: str, lat: float, lng: float) -> dict | None:
+    """Nearest OpenAQ reporting station with measured PM2.5 (within 25 km of the
+    center point), cached for the snapshot TTL. None when unconfigured, out of
+    coverage, or no recent station reports PM2.5 — modelled air is never
+    relabelled as measured."""
+    key = (round(float(lat), 3), round(float(lng), 3))
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = _STATION_CACHE.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    out = None
+    try:
+        r = fetch_stations(city_name, float(lat), float(lng))
+        if r.get("available"):
+            def _num(v):
+                return v if isinstance(v, (int, float)) else None
+            def _recent(iso) -> bool:
+                """True when an OpenAQ updated_utc is within 48h of now (wall clock)."""
+                if not iso:
+                    return False
+                try:
+                    t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+                except ValueError:
+                    return False
+                if t.tzinfo is None:
+                    t = t.replace(tzinfo=timezone.utc)
+                age_s = (datetime.now(timezone.utc) - t).total_seconds()
+                return -86400 <= age_s <= 48 * 3600
+            cands = []
+            for s in r.get("stations") or []:
+                latest = s.get("latest") or {}
+                pm25 = _num((latest.get("pm25") or {}).get("value"))
+                if pm25 is not None and _recent((latest.get("pm25") or {}).get("updated_utc")):
+                    dist = s.get("distance_m")
+                    cands.append((dist if isinstance(dist, (int, float)) else 1 << 62, s, latest))
+            if cands:
+                cands.sort(key=lambda t: t[0])
+                _dist, s, latest = cands[0]
+                def _v(k):
+                    return _num((latest.get(k) or {}).get("value"))
+                pm25 = _v("pm25")
+                out = {"name": s.get("name"), "provider": s.get("provider"), "owner": s.get("owner"),
+                       "distance_m": s.get("distance_m"),
+                       "pm25_ugm3": pm25, "pm10_ugm3": _v("pm10"), "no2_ugm3": _v("no2"), "o3_ugm3": _v("o3"),
+                       "aqi": round(aqi_from_pm25(pm25), 1) if pm25 is not None else None,
+                       "aqi_basis": "US EPA PM2.5 breakpoints (station-measured PM2.5)",
+                       "observed_utc": (latest.get("pm25") or {}).get("updated_utc"),
+                       "source": "openaq-v3"}
+    except Exception as e:
+        log.warning("nearest ground station lookup failed: %s", e)
+    with _CACHE_LOCK:
+        _STATION_CACHE[key] = (now + _TTL_S, out)
+    return out
+
+def _traffic_summary(pairs: list) -> dict | None:
+    """City-level TomTom summary derived over the sampled points (labelled as such)."""
+    vals = [(p, r["traffic"]) for p, r in pairs if r.get("traffic")]
+    if not vals:
+        return None
+    def _nums(k):
+        return [t[k] for _, t in vals if isinstance(t.get(k), (int, float))]
+    speeds, free = _nums("current_speed_kmh"), _nums("free_flow_speed_kmh")
+    ratios = []
+    for _, t in vals:
+        ct, ft = t.get("current_travel_time_s"), t.get("free_flow_travel_time_s")
+        if isinstance(ct, (int, float)) and isinstance(ft, (int, float)) and ft > 0:
+            ratios.append(ct / ft)
+    slowest_point, slowest_speed = None, None
+    for p, t in vals:
+        v = t.get("current_speed_kmh")
+        if isinstance(v, (int, float)) and (slowest_speed is None or v < slowest_speed):
+            slowest_speed, slowest_point = v, p["name"]
+    def _mean(xs):
+        return round(sum(xs) / len(xs), 2) if xs else None
+    return {
+        "points_reporting": len(vals),
+        "mean_current_speed_kmh": (round(sum(speeds) / len(speeds), 1) if speeds else None),
+        "mean_free_flow_speed_kmh": (round(sum(free) / len(free), 1) if free else None),
+        "min_current_speed_kmh": slowest_speed, "slowest_point": slowest_point,
+        "road_closures": sum(1 for _, t in vals if t.get("road_closure")),
+        "mean_travel_time_ratio": _mean(ratios),
+        "source": "tomtom-traffic (city summary derived over sampled snapshot points)",
+    }
 
 def fetch_snapshot(city_id: str | None = None, lat=None, lng=None, name: str | None = None) -> dict:
     city_id, city_name, country, state, points, points_source = _resolve(city_id, lat, lng, name)
@@ -475,12 +696,34 @@ def fetch_snapshot(city_id: str | None = None, lat=None, lng=None, name: str | N
                 _cache_put(kind, p["lat"], p["lng"], parsed)
         for p, row in zip(points, rows):
             row["traffic"] = _traffic(client, p["lat"], p["lng"], tomtom_key)
+    # measured ground truth near the center point (OpenAQ), when coverage exists
+    if rows:
+        clat, clng = rows[0]["lat"], rows[0]["lng"]
+    else:
+        clat = clng = None
+    ground = _nearest_ground_station(city_name, clat, clng) if clat is not None else None
+    summary = _traffic_summary(list(zip(points, rows))) if tomtom_key else None
+    sigs = [((r["weather"] or {}).get("temperature_c"), (r["air"] or {}).get("pm25_ugm3")) for r in rows]
+    distinct = len({s for s in sigs if s[0] is not None or s[1] is not None})
+    model_note = ("Open-Meteo model-grid values (~9-11 km cells), not street-level sensors.")
+    if rows and distinct < len(rows):
+        model_note += (f" {len(rows) - distinct} of {len(rows)} points share a model cell "
+                       "with another point (identical values).")
+    transit_src = ("bundled GTFS feed available for this city — ingest scheduled transit via "
+                   "POST /api/real/gtfs/ingest-bundled (source gtfs-scheduled, schedules not live positions)"
+                   if city_id in BUNDLED_FEEDS else
+                   "per-city GTFS feeds (bundled now: " + ", ".join(sorted(BUNDLED_FEEDS)) + "); scheduled only")
     return {
         "city": city_id, "city_name": city_name, "country": country, "state": state,
         "fetched_at": fetched_at, "mode": "real-live-snapshot",
         "points_source": points_source, "cache_ttl_s": _TTL_S,
+        "model_note": model_note,
+        "ground_station": ground,
+        "traffic_summary": summary,
         "sources": {"weather_air": "open-meteo (live, no key; batched + cached)",
+                    "ground_air": ("openaq-v3 nearest reporting station (measured PM2.5)"
+                                   if ground else "no OpenAQ station with measured PM2.5 within 25 km — modelled air only, never relabelled"),
                     "traffic": "tomtom-traffic" if tomtom_key else "not configured (set TOMTOM_API_KEY) — reported unavailable, never simulated as real",
-                    "transit": "not wired (needs per-city GTFS feed)"},
+                    "transit": transit_src},
         "neighborhoods": rows,
     }

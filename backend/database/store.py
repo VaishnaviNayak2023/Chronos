@@ -552,17 +552,28 @@ class PostgresStore(LocalStore):
             new_params.append(params[int(m.group(1)) - 1])
             return "%s"
         sql2 = re.sub(r"\$(\d+)", _sub, sql)
+        # params=None (not ()) keeps literal % in parameterless SQL (e.g. LIKE patterns) intact.
+        # Callers that already wrote psycopg-style %s placeholders pass params through unchanged.
+        if new_params:
+            bound = tuple(new_params)
+        elif params and "%s" in sql2:
+            bound = tuple(params)
+        else:
+            bound = None
         last = None
         for attempt in range(2):
             try:
                 with psycopg.connect(self.database_url, connect_timeout=10) as conn:
                     conn.read_only = True
                     with conn.cursor() as cur:
-                        cur.execute(sql2, tuple(new_params))
+                        cur.execute(sql2, bound)
                         cols = [d.name for d in cur.description] if cur.description else []
                         return [dict(zip(cols, r)) for r in cur.fetchall()]
             except Exception as e:
                 last = e
+                retryable = isinstance(e, (psycopg.OperationalError, psycopg.InterfaceError)) or "clos" in str(e).lower()
+                if not retryable:
+                    raise
                 log.warning("execute_readonly attempt %d failed: %s", attempt + 1, e)
         raise last
 
@@ -570,15 +581,15 @@ class PostgresStore(LocalStore):
         try:
             end = self._nearest(at); start = end - timedelta(hours=float(hours))
             rows = self.execute_readonly(
-                "SELECT (SELECT AVG(congestion_index) FROM traffic_metrics WHERE time>$1 AND time<=$2) AS congestion,"
-                " (SELECT AVG(average_speed) FROM traffic_metrics WHERE time>$1 AND time<=$2) AS speed,"
-                " (SELECT AVG(aqi) FROM air_quality_metrics WHERE time>$1 AND time<=$2) AS aqi,"
-                " (SELECT AVG(pm25) FROM air_quality_metrics WHERE time>$1 AND time<=$2) AS pm25,"
-                " (SELECT AVG(no2) FROM air_quality_metrics WHERE time>$1 AND time<=$2) AS no2,"
-                " (SELECT AVG(temperature) FROM weather_metrics WHERE time>$1 AND time<=$2) AS temp,"
-                " (SELECT AVG(humidity) FROM weather_metrics WHERE time>$1 AND time<=$2) AS hum,"
-                " (SELECT AVG(delay_minutes) FROM transit_metrics WHERE time>$1 AND time<=$2) AS delay,"
-                " (SELECT SUM(consumption_kwh)/COUNT(DISTINCT time) FROM energy_metrics WHERE time>$1 AND time<=$2) AS energy",
+                "SELECT (SELECT AVG(congestion_index) FROM traffic_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS congestion,"
+                " (SELECT AVG(average_speed) FROM traffic_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS speed,"
+                " (SELECT AVG(aqi) FROM air_quality_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS aqi,"
+                " (SELECT AVG(pm25) FROM air_quality_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS pm25,"
+                " (SELECT AVG(no2) FROM air_quality_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS no2,"
+                " (SELECT AVG(temperature) FROM weather_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS temp,"
+                " (SELECT AVG(humidity) FROM weather_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS hum,"
+                " (SELECT AVG(delay_minutes) FROM transit_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS delay,"
+                " (SELECT SUM(consumption_kwh)/COUNT(DISTINCT time) FROM energy_metrics WHERE time>$1 AND time<=$2 AND source='simulation') AS energy",
                 (start, end))
             r = rows[0] if rows else {}
             base = super().kpis(hours, at)

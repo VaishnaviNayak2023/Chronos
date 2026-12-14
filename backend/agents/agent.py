@@ -367,7 +367,7 @@ def _narrative(intent: str, ev, store, question: str):
         top = ev[0] if ev else {}
         return (f"**{top.get('name','—')}** has the highest congestion right now (index {top.get('congestion')}, "
                 f"avg speed {top.get('avg_speed')} km/h).",
-                [f"C lowest-congestion area: {ev[-1].get('name')} ({ev[-1].get('congestion')})." if ev else "No data."],
+                [f"Lowest-congestion area: {ev[-1].get('name')} ({ev[-1].get('congestion')})." if ev else "No data."],
                 ["Inspect the top-ranked roads in Traffic Intelligence before signal retiming.",
                  "Ask: “Simulate closing Main Street for 2 hours” to test redistribution."],
                 "Live snapshot at the latest persisted hour; congestion is the mean of road indices in each neighborhood.")
