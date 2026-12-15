@@ -8,7 +8,7 @@ the primary path.
 """
 from __future__ import annotations
 import math, os
-import requests
+import httpx
 
 SOURCE_LABEL = "purpleair"
 _API = "https://api.purpleair.com/v1/sensors"
@@ -65,16 +65,16 @@ def purpleair_nearby(lat: float, lng: float, radius_km: float = 25) -> dict:
                        "OpenAQ fusion instead."),
         }
     fields = "latitude,longitude,pm2.5,pm2.5_atm,temperature,humidity,last_seen,name"
-    resp = requests.get(
-        _API,
-        params={"fields": fields, "location_type": 0,
-                "nwlat": lat + radius_km / 111.0, "selat": lat - radius_km / 111.0,
-                "nwlng": lng - radius_km / (111.0 * max(math.cos(math.radians(lat)), 0.2)),
-                "selng": lng + radius_km / (111.0 * max(math.cos(math.radians(lat)), 0.2))},
-        headers={"X-API-Key": key},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    out = parse_sensors(resp.json(), lat, lng, radius_km)
+    with httpx.Client(timeout=30, headers={"X-API-Key": key}) as client:
+        resp = client.get(
+            _API,
+            params={"fields": fields, "location_type": 0,
+                    "nwlat": lat + radius_km / 111.0, "selat": lat - radius_km / 111.0,
+                    "nwlng": lng - radius_km / (111.0 * max(math.cos(math.radians(lat)), 0.2)),
+                    "selng": lng + radius_km / (111.0 * max(math.cos(math.radians(lat)), 0.2))},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    out = parse_sensors(payload, lat, lng, radius_km)
     out["radius_km"] = radius_km
     return out
