@@ -1,0 +1,44 @@
+# CHRONOS — Render Blueprint (permanent cloud deploy)
+# Two Docker web services built from this repo:
+#   chronos-backend  FastAPI API  (talks to your Tiger Cloud service)
+#   chronos-web      Next.js UI   (built with NEXT_PUBLIC_API_BASE = backend URL)
+#
+# Deploy order matters (see docs/DEPLOY.md):
+#  1. Create the Blueprint; Render prompts for the secret env vars below.
+#  2. After chronos-backend gets its public URL, set on chronos-backend:
+#       CORS_ORIGINS=https://<chronos-web-url>
+#     and on chronos-web:
+#       NEXT_PUBLIC_API_BASE=https://<chronos-backend-url>
+#     Both services redeploy automatically when env vars change.
+services:
+  - type: web
+    name: chronos-backend
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /api/status
+    plan: free
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: TOMTOM_API_KEY
+        sync: false
+      - key: OPENAQ_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: TIGER_MCP_ENABLED
+        value: "false"
+      - key: SIM_DAYS
+        value: "30"
+
+  - type: web
+    name: chronos-web
+    runtime: docker
+    dockerfilePath: ./apps/web/Dockerfile
+    dockerContext: ./apps/web
+    healthCheckPath: /overview
+    plan: free
+    envVars:
+      - key: NEXT_PUBLIC_API_BASE
+        sync: false

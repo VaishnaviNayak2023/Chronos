@@ -73,6 +73,8 @@ Then copy `.env.example` → `.env`, set `DATABASE_URL` (from `tiger service get
 
 Docker alternative (local TimescaleDB mirror of the Tiger engine): `docker compose up` (db + backend + web). See [docker-compose.yml](docker-compose.yml).
 
+**Permanent cloud deploy:** a [Render Blueprint](render.yaml) (`chronos-backend` + `chronos-web`, Docker) pointed at your Tiger Cloud `DATABASE_URL` — step-by-step runbook in [docs/DEPLOY.md](docs/DEPLOY.md).
+
 ## What to click in the demo (5 minutes)
 
 1. **Overview** — live KPIs, MapLibre twin, trend charts, events, anomalies. Change the range (15m → 30d); everything re-queries.
