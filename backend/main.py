@@ -24,7 +24,10 @@ from services.realdata import (list_cities, search_cities, fetch_snapshot, fetch
                                fetch_stations, CITIES, load_registry, load_places)
 from services.real_ingest import ingest_snapshot, source_summary
 from services.gtfs import (parse_gtfs_zip, expand_schedule, ingest_rows,
-                          download_bundled_feed, BUNDLED_FEEDS)
+                           download_bundled_feed, BUNDLED_FEEDS)
+from services.history import backfill_history, read_history
+from services.gtfs_rt import RT_FEEDS, ingest_realtime
+from services.real_scenario import estimate_real_whatif
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("chronos")
@@ -198,6 +201,63 @@ def gtfs_ingest_bundled(city: str = Query("bengaluru"), date: str | None = Query
     if "error" in out:
         return JSONResponse(status_code=400, content={"detail": out["error"]})
     return _jsonable({**out, "feed": BUNDLED_FEEDS[city]["name"], "feed_license": BUNDLED_FEEDS[city]["license"]})
+
+@app.post("/api/real/history/backfill")
+def real_history_backfill(city: str | None = Query(None), lat: float | None = Query(None),
+                          lng: float | None = Query(None), name: str | None = Query(None),
+                          days: int = Query(30)):
+    """Backfill real hourly history (ERA5 weather + CAMS air) for a place into
+    Tiger (source open-meteo-archive). Idempotent; safe to re-run."""
+    try:
+        return _jsonable(backfill_history(store, city, lat, lng, name, days))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"detail": f"archive fetch failed: {e}"})
+
+@app.get("/api/real/history")
+def real_history(city: str | None = Query(None), lat: float | None = Query(None),
+                 lng: float | None = Query(None), name: str | None = Query(None),
+                 days: int = Query(30)):
+    """Merged hourly series + stats from a previous backfill for the place."""
+    try:
+        return _jsonable(read_history(store, city, lat, lng, name, days))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+
+@app.get("/api/real/gtfs/realtime/feeds")
+def gtfs_rt_feeds():
+    return _jsonable({"feeds": [{"id": fid, **meta} for fid, meta in RT_FEEDS.items()],
+                      "note": "Live GTFS-Realtime vehicle-position feeds (mirrored via reclaim.city). "
+                              "Ingestion persists one snapshot at the feed timestamp into "
+                              "transit_metrics (source gtfs-realtime) — real positions, "
+                              "delay vs schedule not computed."})
+
+@app.post("/api/real/gtfs/realtime/ingest")
+def gtfs_rt_ingest(feed: str = Query("delhi")):
+    try:
+        return _jsonable(ingest_realtime(store, feed))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"detail": f"realtime fetch failed: {e}"})
+
+@app.post("/api/real/scenario")
+def real_scenario(city: str = Query(...), scenario_type: str = Query("traffic_surge"),
+                  traffic_increase_pct: float = Query(30), capacity_reduction_pct: float = Query(80),
+                  rainfall_mm_h: float = Query(12), point: str | None = Query(None),
+                  duration_hours: int = Query(12)):
+    """First-order what-if on measured snapshot baselines (see real_scenario)."""
+    try:
+        snap = fetch_snapshot(city_id=city)
+        return _jsonable(estimate_real_whatif(
+            snap, scenario_type=scenario_type, traffic_increase_pct=traffic_increase_pct,
+            capacity_reduction_pct=capacity_reduction_pct, rainfall_mm_h=rainfall_mm_h,
+            point=point, duration_hours=duration_hours))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"detail": f"snapshot fetch failed: {e}"})
 
 # ---------------------------------------------------------------- status
 @app.get("/api/health")

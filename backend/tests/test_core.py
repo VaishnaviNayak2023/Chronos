@@ -200,3 +200,99 @@ def test_kpis_null_sql_falls_back_to_local_values():
     assert out["source"] == "tiger-cloud-sql"
     assert out["avg_congestion"] is not None
     assert out["citywide_aqi"] is not None
+
+# ---------------------------------------------------------------- registry grid sampling
+def test_registry_grid_sampling():
+    from services.realdata import _resolve, _grid_points
+    _cid, name, _co, _st, points, source = _resolve("in1269743", None, None, None)  # Indore (registry town)
+    assert source == "registry-grid-3x3"
+    assert len(points) == 9
+    assert points[0]["name"] == name  # centre first (ground-station fusion anchors here)
+    assert abs(abs(points[1]["lat"] - points[0]["lat"]) - 0.09) < 1e-6  # north cell one grid step away
+    ids = [p["id"] for p in points]
+    assert len(set(ids)) == 9
+    grid = _grid_points("x1", "Village", 10.0, 20.0, 0.045)
+    assert grid[0]["name"] == "Village" and "north-east" in grid[2]["name"]
+
+# ---------------------------------------------------------------- real history archive rows
+def test_history_row_building_skips_missing_hours():
+    from services.history import build_history_rows
+    wx = {"hourly": {"time": ["2026-12-01T00:00", "2026-12-01T01:00", "2026-12-01T02:00"],
+                     "temperature_2m": [15.1, None, 16.0], "relative_humidity_2m": [60, 61, 62],
+                     "precipitation": [0.0, 0.0, 0.1], "wind_speed_10m": [5, 6, 7],
+                     "wind_direction_10m": [90, 100, 110], "surface_pressure": [1010, 1011, 1012]}}
+    air = {"hourly": {"time": ["2026-12-01T00:00", "2026-12-01T01:00", "2026-12-01T02:00"],
+                      "pm2_5": [74.7, 80.0, None], "pm10": [90, 95, 100],
+                      "nitrogen_dioxide": [10.3, 12.0, 13.0], "carbon_monoxide": [300, 310, 320],
+                      "ozone": [20, 21, 22]}}
+    wx_rows, air_rows = build_history_rows(wx, air)
+    assert len(wx_rows) == 2 and len(air_rows) == 2  # null-temp / null-pm25 hours skipped, never interpolated
+    assert wx_rows[0]["temperature"] == 15.1 and wx_rows[0]["time"].tzinfo is not None
+    assert air_rows[0]["pm25"] == 74.7 and abs(air_rows[0]["aqi"] - aqi_from_pm25(74.7)) < 0.11
+
+def test_history_backfill_requires_tiger_store(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    from services.history import backfill_history
+    try:
+        backfill_history(STORE, city_id="in1269743", days=2)
+        raise AssertionError("expected ValueError on local fallback store")
+    except ValueError as e:
+        assert "Tiger" in str(e)
+
+# ---------------------------------------------------------------- GTFS-Realtime parsing
+def test_gtfs_rt_parse_vehicle_positions():
+    from google.transit import gtfs_realtime_pb2 as g
+    from services.gtfs_rt import parse_vehicle_positions, RT_FEEDS
+    fm = g.FeedMessage()
+    fm.header.gtfs_realtime_version = "2.0"
+    fm.header.timestamp = 1797300000
+    e1 = fm.entity.add(); e1.id = "e1"
+    e1.vehicle.trip.route_id = "2227"
+    e1.vehicle.vehicle.id = "DL51EV3384"
+    e1.vehicle.position.latitude = 28.698; e1.vehicle.position.longitude = 77.1196
+    e1.vehicle.position.speed = 8.333  # ~30 km/h
+    e1.vehicle.timestamp = 1797300000
+    e2 = fm.entity.add(); e2.id = "e2"  # alert-only entity: skipped
+    e2.alert.header_text.translation.add().text = "diversion"
+    rows, header_ts = parse_vehicle_positions(fm.SerializeToString())
+    assert header_ts is not None and len(rows) == 1
+    r = rows[0]
+    assert r["vehicle_id"] == "DL51EV3384" and r["route_id"] == "2227"
+    assert r["speed_kmh"] == 30.0
+    assert "delhi" in RT_FEEDS and "bengaluru" in RT_FEEDS
+
+def test_bundled_feeds_expanded_registry():
+    for cid in ("delhi", "mumbai", "hyderabad", "chennai", "pune", "kolkata"):
+        assert cid in BUNDLED_FEEDS, cid
+        assert BUNDLED_FEEDS[cid]["mirror"].endswith(".zip")
+
+# ---------------------------------------------------------------- real-city what-if math
+def test_real_whatif_surge_and_closure():
+    from services.real_scenario import estimate_real_whatif
+    snap = {"city": "in1269743", "city_name": "Indore", "neighborhoods": [
+        {"id": "a", "name": "Centre", "lat": 22.72, "lng": 75.86,
+         "traffic": {"current_speed_kmh": 25.0, "free_flow_speed_kmh": 50.0}, "air": {"aqi": 120, "pm25_ugm3": 70}},
+        {"id": "b", "name": "North cell", "lat": 22.81, "lng": 75.86,
+         "traffic": {"current_speed_kmh": 40.0, "free_flow_speed_kmh": 50.0}, "air": {"aqi": 90, "pm25_ugm3": 50}},
+    ]}
+    out = estimate_real_whatif(snap, "traffic_surge", traffic_increase_pct=30, duration_hours=6)
+    # Centre congestion baseline = 1 - 25/50 = 0.5; surge factor 1.3^1.5
+    centre = [p for p in out["per_point"] if p["name"] == "Centre"][0]
+    assert abs(centre["congestion"] - round(0.5 * 1.3 ** 1.5, 3)) < 0.002
+    assert out["summary"]["avg_congestion_delta"] > 0
+    assert "Illustrative" in out["label"]
+    out2 = estimate_real_whatif(snap, "road_closure", capacity_reduction_pct=80)
+    assert out2["parameters"]["closed_point"] == "Centre"  # slowest baseline point
+    try:
+        estimate_real_whatif({"neighborhoods": [{"name": "X", "lat": 0, "lng": 0, "traffic": None, "air": {}}]})
+        raise AssertionError("expected ValueError without TomTom baselines")
+    except ValueError:
+        pass
+
+# ---------------------------------------------------------------- agent real-history intent
+def test_real_history_intent_and_local_unavailable():
+    from agents.agent import _plan
+    plan = _plan("Summarize the archived real air history (Open-Meteo archive) by place", STORE)
+    assert plan["intent"] == "real_history"
+    ev, _rows = _evidence("real_history", STORE)
+    assert ev["available"] is False and "Tiger" in ev["reason"]

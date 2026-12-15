@@ -542,6 +542,24 @@ def fetch_stations(city_name: str, lat=None, lng=None, radius_m: int = 25000) ->
             "center": {"lat": clat, "lng": clng}, "radius_m": int(radius_m),
             "count": len(stations), "stations": stations}
 
+def _grid_points(base_id: str, name: str, lat: float, lng: float, spacing_deg: float) -> list[dict]:
+    """3x3 modelled-grid sampling around a registry centre (centre first).
+
+    Open-Meteo weather/air are ~9-11 km model cells, so a town/village is
+    represented by its centre cell plus the 8 neighbouring cells, each
+    labelled as a grid cell (never as sensors). Duplicate model cells are
+    called out in the snapshot's model_note.
+    """
+    dirs = [("centre", 0, 0), ("north", 1, 0), ("north-east", 1, 1), ("east", 0, 1),
+            ("south-east", -1, 1), ("south", -1, 0), ("south-west", -1, -1),
+            ("west", 0, -1), ("north-west", 1, -1)]
+    pts = []
+    for i, (label, dlat, dlng) in enumerate(dirs):
+        nm = name if label == "centre" else f"{name} {label} cell"
+        pts.append(_n(f"{base_id}_g{i}", nm,
+                      round(lat + dlat * spacing_deg, 6), round(lng + dlng * spacing_deg, 6)))
+    return pts
+
 def _resolve(city_id: str | None, lat, lng, name):
     """Return (city_id, city_name, country, state, points, points_source)."""
     if lat is not None and lng is not None:
@@ -558,11 +576,11 @@ def _resolve(city_id: str | None, lat, lng, name):
     reg = _by_id().get(city_id)
     if reg:
         return city_id, reg["name"], "India", reg.get("state"), \
-            [_n(reg["id"], reg["name"], reg["lat"], reg["lng"])], "registry-center"
+            _grid_points(reg["id"], reg["name"], reg["lat"], reg["lng"], 0.09), "registry-grid-3x3"
     pl = _places_by_id().get(city_id)
     if pl:
         return city_id, pl["name"], "India", pl.get("state"), \
-            [_n(pl["id"], pl["name"], pl["lat"], pl["lng"])], "registry-place-center"
+            _grid_points(pl["id"], pl["name"], pl["lat"], pl["lng"], 0.045), "registry-place-grid-3x3"
     raise ValueError(f"unknown city '{city_id}'; curated: {sorted(CITIES)}; "
                      f"India registry: {len(load_registry())} towns + {len(load_places())} places (search via /api/cities?q=...)")
 

@@ -34,6 +34,79 @@ BUNDLED_FEEDS = {
         "license": "ODbL — unofficial dataset (Vonter/bmtc-gtfs, sourced from Namma BMTC app data; timetables known-imperfect)",
         "agency_timezone": "Asia/Kolkata",
     },
+    # reclaim.city India_GTFS mirrors of operator-published feeds (download +
+    # parse verified at integration time). Keys double as ingest city ids;
+    # ingest is per-feed, independent of the curated snapshot city list.
+    "delhi": {
+        "name": "Delhi buses (DTC/cluster)",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/delhi/bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/delhi.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (Open Transit Data Delhi terms)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "mumbai": {
+        "name": "Mumbai region bus (BEST/TMT/KDMT/VVMT)",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/maharashtra/mumbai/bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/mumbai.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "hyderabad": {
+        "name": "Hyderabad TGSRTC city bus (official open data)",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/telangana/hyderabad/bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/hyderabad.zip",
+        "license": "Official open-data GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "chennai": {
+        "name": "Chennai MTC bus",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/tamil-nadu/chennai/mtc-bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/mtc.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "pune": {
+        "name": "Pune PMPML bus",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/maharashtra/pune/bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/pune.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "kolkata": {
+        "name": "Kolkata (bus/metro/suburban/ferry)",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/west-bengal/kolkata/all-modes.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/kolkata.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "ahmedabad": {
+        "name": "Ahmedabad (AMTS/JANMARG BRTS/GTSL)",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/gujarat/ahmedabad/bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/ahmedabad.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "kochi": {
+        "name": "Kochi bus",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/kerala/kochi/bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/kochi.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "jaipur": {
+        "name": "Jaipur bus",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/rajasthan/jaipur/bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/jaipur.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
+    "lucknow": {
+        "name": "Lucknow bus",
+        "url": "https://raw.githubusercontent.com/reclaimchennai/India_GTFS/main/uttar-pradesh/lucknow/bus.zip",
+        "mirror": "https://maps.reclaim.city/gtfs/lucknow.zip",
+        "license": "Operator-published GTFS via reclaim.city India_GTFS (see feed_info.txt in feed)",
+        "agency_timezone": "Asia/Kolkata",
+    },
 }
 
 def _read_csv(z: zipfile.ZipFile, name: str) -> list[dict]:
@@ -196,17 +269,27 @@ def expand_schedule(data: bytes, service_date: str | None = None,
     if service_date:
         d = _parse_yyyymmdd(service_date)
     else:
-        if calendar:
-            start = min(v[1] for v in calendar.values())
-        elif exceptions:
-            start = min(k[1] for k in exceptions)
-        else:
-            raise ValueError("GTFS feed has no calendar.txt/calendar_dates.txt service dates")
-        d = start
+        # Default: today's service in the agency timezone (walk forward, then
+        # backward, within the feed's calendar window for an active date).
+        today_local = datetime.now(tz).date()
+        found = None
+        probe = today_local
         for _ in range(370):
-            if active_services(d):
+            if active_services(probe):
+                found = probe
                 break
-            d += timedelta(days=1)
+            probe += timedelta(days=1)
+        if found is None:
+            probe = today_local
+            for _ in range(370):
+                if active_services(probe):
+                    found = probe
+                    break
+                probe -= timedelta(days=1)
+        if found is None:
+            raise ValueError("GTFS feed has no active service date near today "
+                             "(explicit ?date=YYYYMMDD required)")
+        d = found
 
     active = active_services(d)
     if not active:

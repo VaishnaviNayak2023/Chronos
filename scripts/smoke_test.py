@@ -2,7 +2,8 @@
 
 Usage:
     python scripts/smoke_test.py [--base http://localhost:8000] [--web http://localhost:3000]
-Exit code 0 only if every check passes. Read-only except one AI ask.
+Exit code 0 only if every check passes. Writes: one AI ask (stored investigation),
+one small real-history backfill (idempotent archive rows), one what-if estimate (stateless).
 """
 import argparse, json, sys, urllib.request, urllib.error
 
@@ -50,6 +51,20 @@ def main() -> int:
     if not args.skip_snapshot:
         check("real snapshot (bengaluru, live)", lambda: f"points={len(jget('/api/real/snapshot?city=bengaluru', 120)['neighborhoods'])}")
     check("real ingested summary", lambda: f"tables={list(jget('/api/real/ingested')['tables'])}")
+    check("gtfs bundled feeds (multi-city)", lambda: f"ids={sorted(f['id'] for f in jget('/api/real/gtfs/feeds')['feeds'])}")
+    check("gtfs-realtime feeds", lambda: f"ids={sorted(f['id'] for f in jget('/api/real/gtfs/realtime/feeds')['feeds'])}")
+    def _history_check():
+        _s, bf = post_json(B + "/api/real/history/backfill?city=in1269743&days=7", {}, timeout=180)
+        hist = jget("/api/real/history?city=in1269743&days=7", 120)
+        assert hist.get("available") and hist["stats"]["hours"] > 0, f"no history points: {hist}"
+        return f"inserted_wx={bf['inserted_weather']} hours={hist['stats']['hours']} worst_aqi={hist['stats']['worst_aqi']}"
+    check("real history backfill+read (indore 7d)", _history_check)
+    def _scenario_check():
+        _s, r = post_json(B + "/api/real/scenario?city=bengaluru&scenario_type=traffic_surge&traffic_increase_pct=30&duration_hours=2", {}, timeout=240)
+        d = r["summary"]["avg_congestion_delta"]
+        assert d is not None and d > 0, f"expected positive congestion delta, got {r['summary']}"
+        return f"delta={d} points={r['points_reporting']}"
+    check("real what-if surge (bengaluru)", _scenario_check)
     check("AI ask", lambda: f"source={post_json(B + '/api/ai/ask', {'question': 'Which neighborhood has the highest congestion right now?'})[1]['execution_source']}")
     check("frontend /overview", lambda: f"HTTP {get(W + '/overview', 30)[0]}")
     check("frontend /real-cities", lambda: f"HTTP {get(W + '/real-cities', 30)[0]}")

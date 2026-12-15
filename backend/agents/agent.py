@@ -169,6 +169,19 @@ def _plan(question: str, store) -> dict:
                "       AVG(aqi) AS avg_aqi\nFROM air_quality_metrics GROUP BY 1,2 ORDER BY 1,2 LIMIT 200")
         return {"intent": "co_rising", "sql": sql, "tables": ["traffic_hourly", "air_hourly"]}
 
+    if re.search(r"archive|backfill|real[- ]city|real[- ]world", q):
+        sql = ("SELECT a.neighborhood_id, n.name, count(*) AS hours,\n"
+               "       round(avg(a.pm25), 1) AS avg_pm25, max(a.aqi) AS worst_aqi,\n"
+               "       round(avg(w.temperature), 1) AS avg_temp_c,\n"
+               "       min(w.temperature) AS min_temp_c, max(w.temperature) AS max_temp_c\n"
+               "FROM air_quality_metrics a\n"
+               "JOIN weather_metrics w ON w.time = a.time AND w.neighborhood_id = a.neighborhood_id\n"
+               "JOIN neighborhoods n ON n.id = a.neighborhood_id\n"
+               "WHERE a.source = 'open-meteo-archive'\n"
+               "GROUP BY 1, 2 ORDER BY worst_aqi DESC LIMIT 20")
+        return {"intent": "real_history", "sql": sql,
+                "tables": ["air_quality_metrics", "weather_metrics", "neighborhoods"]}
+
     if re.search(r"compar|versus|vs\.?|last (week|month)|yesterday|seven days|same day", q):
         sql = ("SELECT time_bucket('1 day', time) AS day, AVG(congestion_index) AS avg_congestion\n"
                "FROM traffic_metrics\n"
@@ -201,6 +214,46 @@ def _plan(question: str, store) -> dict:
 def _evidence(intent: str, store, params: dict | None = None):
     now = store.now
     T = store.tables
+
+    if intent == "real_history":
+        if getattr(store, "mode", None) != "tiger-cloud-postgres":
+            return {"available": False,
+                    "reason": "Real archive history lives in Tiger Cloud; this backend is in "
+                              "local-simulation-fallback mode, which holds no real-world rows."}, []
+        def _num(v):
+            return float(v) if v is not None else None
+        try:
+            rows = store.execute_readonly(
+                "SELECT a.neighborhood_id, n.name, count(*) AS hours, "
+                "round(avg(a.pm25),1) AS avg_pm25, max(a.aqi) AS worst_aqi, "
+                "round(avg(w.temperature),1) AS avg_temp_c, "
+                "min(w.temperature) AS min_temp_c, max(w.temperature) AS max_temp_c "
+                "FROM air_quality_metrics a "
+                "JOIN weather_metrics w ON w.time = a.time AND w.neighborhood_id = a.neighborhood_id "
+                "JOIN neighborhoods n ON n.id = a.neighborhood_id "
+                "WHERE a.source = 'open-meteo-archive' GROUP BY 1,2 ORDER BY worst_aqi DESC LIMIT 20")
+        except Exception as e:
+            return {"available": False, "reason": f"archive query failed: {e}"}, []
+        if not rows:
+            return {"available": False,
+                    "reason": "No real archive history backfilled yet. Use POST "
+                              "/api/real/history/backfill?city=<id>&days=30 on the Real Cities page."}, []
+        places = [{"name": r["name"], "hours": int(r["hours"]), "avg_pm25": _num(r["avg_pm25"]),
+                   "worst_aqi": _num(r["worst_aqi"]), "avg_temp_c": _num(r["avg_temp_c"]),
+                   "min_temp_c": _num(r["min_temp_c"]), "max_temp_c": _num(r["max_temp_c"])} for r in rows]
+        worst_hour = None
+        try:
+            wh = store.execute_readonly(
+                "SELECT time, aqi, pm25 FROM air_quality_metrics "
+                "WHERE source = 'open-meteo-archive' AND neighborhood_id = $1 "
+                "ORDER BY aqi DESC LIMIT 1", (rows[0]["neighborhood_id"],))
+            if wh:
+                worst_hour = {"time": str(wh[0]["time"]), "aqi": _num(wh[0]["aqi"]),
+                              "pm25": _num(wh[0]["pm25"])}
+        except Exception:
+            pass
+        return {"available": True, "places": places, "worst_hour_top_place": worst_hour}, places
+
     if intent == "congestion_rank":
         rows = sorted(store.neighborhood_latest(now), key=lambda x: x["congestion"], reverse=True)
         return _fmt_rows(rows, ["name", "congestion", "avg_speed"]), rows
@@ -363,6 +416,28 @@ def _parse(s):
 # ---------------------------------------------------------------- narrative
 def _narrative(intent: str, ev, store, question: str):
     now = store.now
+    if intent == "real_history":
+        if not (isinstance(ev, dict) and ev.get("available")):
+            reason = ev.get("reason", "No archived real history available.") if isinstance(ev, dict) else "No archived real history available."
+            return (f"I can't summarise real archive history yet: {reason}",
+                    ["Backfill a place first (Real Cities → “Backfill 30-day history”), then ask again."],
+                    ["Backfill real history for the place you care about, then retry this question."],
+                    "Real ERA5/CAMS archive rows (source open-meteo-archive) in Tiger Cloud; "
+                    "modelled ~9–11 km grid values, not street sensors.")
+        places = ev.get("places") or []
+        q = (question or "").lower()
+        top = next((p for p in places if p["name"].split(" — ")[0].lower() in q), places[0] if places else {})
+        wh = ev.get("worst_hour_top_place") or {}
+        names = ", ".join(p["name"].split(" — ")[0] for p in places[:3])
+        return (f"**{top.get('name', '—')}** (real archive): worst hourly AQI {top.get('worst_aqi')} over "
+                f"{top.get('hours')} backfilled hours, average PM2.5 {top.get('avg_pm25')} µg/m³, "
+                f"temperatures {top.get('min_temp_c')}–{top.get('max_temp_c')} °C (avg {top.get('avg_temp_c')} °C).",
+                [f"Worst archived hour for the top place: AQI {wh.get('aqi')} at {wh.get('time')} (PM2.5 {wh.get('pm25')} µg/m³).",
+                 f"Places with archived history: {names}. AQI is US EPA PM2.5-based, computed from archived PM2.5."],
+                ["Open Real Cities → history chart for the hour-by-hour curve behind these numbers.",
+                 "Backfill more places (or a longer window, up to 92 days) to compare across cities."],
+                "Open-Meteo archive (ERA5 weather + CAMS air reanalysis, modelled grid); "
+                "missing hours were skipped at backfill, never interpolated.")
     if intent == "congestion_rank":
         top = ev[0] if ev else {}
         return (f"**{top.get('name','—')}** has the highest congestion right now (index {top.get('congestion')}, "
@@ -605,4 +680,5 @@ SUGGESTED_QUESTIONS = [
     "Which neighborhoods consistently experience poor air quality during rush hour?",
     "Simulate closing Central Avenue for 2 hours.",
     "Simulate a 30% increase in city traffic.",
+    "Summarize the archived real air history (Open-Meteo archive) by place.",
 ]

@@ -31,6 +31,7 @@ export default function RealCitiesPage() {
   const [snapError, setSnapError] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [hist, setHist] = useState<any>(null);
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -58,7 +59,7 @@ export default function RealCitiesPage() {
 
   async function loadSnapshot(entry: CityEntry) {
     setSelected(entry);
-    setSnapshot(null); setSnapError(null); setMsg(null);
+    setSnapshot(null); setSnapError(null); setMsg(null); setHist(null);
     setSnapLoading(true);
     try {
       const s = await apiGet<any>(`/api/real/snapshot?city=${encodeURIComponent(entry.id)}`);
@@ -71,7 +72,11 @@ export default function RealCitiesPage() {
   function fmtResult(kind: string, r: any): string {
     if (kind === "ingest") return `Ingested into Tiger Cloud: +${r.inserted_weather} weather, +${r.inserted_air} air rows · source ${r.source} · ${fmtTime(r.ingested_at)}`;
     if (kind === "roads") return `OpenStreetMap roads within ${fmtInt(r.radius_m)} m: ${fmtInt(r.count)} ways. Top: ${((r.roads || []).slice(0, 8).map((x: any) => x.name || x.highway_type).join(", ") || "—")}`;
-    if (kind === "gtfs") return `BMTC GTFS scheduled transit ingested: +${fmtInt(r.inserted)} rows for ${r.service_date} (source gtfs-scheduled${r.counts?.truncated_at_max_rows ? `; capped at ${fmtInt(r.attempted)} of ${fmtInt(r.counts.stop_times_active_seen)} scheduled stop-times that day` : ""}; schedules, not live positions)`;
+    if (kind === "gtfs") return `GTFS scheduled transit ingested (${r.feed || "bundled feed"}): +${fmtInt(r.inserted)} rows for ${r.service_date} (source gtfs-scheduled${r.counts?.truncated_at_max_rows ? `; capped at ${fmtInt(r.attempted)} of ${fmtInt(r.counts.stop_times_active_seen)} scheduled stop-times that day` : ""}; schedules, not live positions)`;
+    if (kind === "rt") return `Live vehicle positions ingested (${r.feed_name}): +${fmtInt(r.inserted)} of ${fmtInt(r.entities)} vehicles at feed time ${fmtTime(r.feed_timestamp)} (source gtfs-realtime)`;
+    if (kind === "history") return `Real history backfilled: +${fmtInt(r.inserted_weather)} weather, +${fmtInt(r.inserted_air)} air hourly rows (${r.requested_window?.start} → ${r.requested_window?.end}, covered ${r.covered_hours?.weather ?? "—"}h weather / ${r.covered_hours?.air ?? "—"}h air, source ${r.source})`;
+    if (kind === "histchart") return r.available ? `History chart loaded: ${fmtInt(r.stats?.hours)} hourly points · temp avg ${fmt(r.stats?.temp_avg_c)}°C · PM2.5 avg ${fmt(r.stats?.pm25_avg_ugm3)} µg/m³${r.stats?.worst_aqi ? ` · worst AQI ${fmt(r.stats.worst_aqi.aqi, 0)}` : ""}` : `No backfilled history yet for this place (${r.reason || "run Backfill first"})`;
+    if (kind === "realscn") return `Real-city what-if (${r.scenario_type}${r.parameters?.closed_point ? ` — closed point: ${r.parameters.closed_point}` : ""}): congestion ${fmt(r.summary?.avg_congestion, 2)} → ${fmt(r.summary?.avg_congestion_scenario, 2)} (Δ ${fmt(r.summary?.avg_congestion_delta, 2)}), speed ${fmt(r.summary?.avg_speed_kmh, 0)} → ${fmt(r.summary?.avg_speed_scenario_kmh, 0)} km/h, AQI ${fmt(r.summary?.avg_aqi, 0)} → ${fmt(r.summary?.avg_aqi_scenario, 0)} over ${r.parameters?.duration_hours ?? "—"}h · first-order estimate from measured baselines (see assumptions)`;
     if (kind === "stations") {
       if (!r.available) return `Ground stations unavailable: ${r.reason}`;
       return `OpenAQ ground stations (${r.count}): ${(r.stations || []).slice(0, 5).map((s: any) => {
@@ -91,6 +96,27 @@ export default function RealCitiesPage() {
     catch (e: any) { setMsg(`Failed: ${String(e.message || e)}`); }
     finally { setBusy(null); }
   }
+
+  async function loadHistory() {
+    if (!selected) return null;
+    const r = await apiGet<any>(`/api/real/history?city=${encodeURIComponent(selected.id)}&days=30`);
+    setHist(r);
+    return r;
+  }
+
+  async function backfillHistory() {
+    if (!selected) return;
+    setBusy("history"); setMsg(null);
+    try {
+      const r = await apiPost<any>(`/api/real/history/backfill?city=${encodeURIComponent(selected.id)}&days=30`);
+      setMsg(fmtResult("history", r));
+      await loadHistory();
+    } catch (e: any) { setMsg(`Failed: ${String(e.message || e)}`); }
+    finally { setBusy(null); }
+  }
+
+  const GTFS_IDS = ["bengaluru", "delhi", "mumbai", "hyderabad", "chennai", "pune", "kolkata", "ahmedabad", "kochi", "jaipur", "lucknow"];
+  const RT_IDS = ["delhi", "bengaluru", "mumbai", "pune", "ahmedabad"];
 
   const points: any[] = snapshot?.neighborhoods || [];
 
@@ -176,12 +202,34 @@ export default function RealCitiesPage() {
               className="inline-flex items-center gap-1.5 rounded-md border border-[#26314a] bg-[#0b0f1a] px-2.5 py-1.5 text-[12px] text-slate-200 transition hover:border-cyan-800 disabled:opacity-40">
               <Gauge size={13} /> {busy === "stations" ? "Checking stations…" : "Ground stations"}
             </button>
-            {selected.id === "bengaluru" && (
-              <button disabled={busy !== null} onClick={() => act("gtfs", () => apiPost(`/api/real/gtfs/ingest-bundled?city=bengaluru`))}
+            <button disabled={busy !== null} onClick={backfillHistory}
+              className="inline-flex items-center gap-1.5 rounded-md border border-cyan-800 bg-cyan-950/60 px-2.5 py-1.5 text-[12px] font-medium text-cyan-100 transition hover:bg-cyan-900/50 disabled:opacity-40">
+              <RefreshCw size={13} /> {busy === "history" ? "Backfilling archive…" : "Backfill 30-day real history"}
+            </button>
+            <button disabled={busy !== null} onClick={() => act("histchart", loadHistory)}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#26314a] bg-[#0b0f1a] px-2.5 py-1.5 text-[12px] text-slate-200 transition hover:border-cyan-800 disabled:opacity-40">
+              <Thermometer size={13} /> Show history chart
+            </button>
+            {GTFS_IDS.includes(selected.id) && (
+              <button disabled={busy !== null} onClick={() => act("gtfs", () => apiPost(`/api/real/gtfs/ingest-bundled?city=${encodeURIComponent(selected.id)}`))}
                 className="inline-flex items-center gap-1.5 rounded-md border border-violet-800 bg-violet-950/60 px-2.5 py-1.5 text-[12px] font-medium text-violet-200 transition hover:bg-violet-900/50 disabled:opacity-40">
-                <Bus size={13} /> {busy === "gtfs" ? "Ingesting BMTC GTFS…" : "Ingest BMTC GTFS schedule"}
+                <Bus size={13} /> {busy === "gtfs" ? "Ingesting GTFS…" : `Ingest ${selected.name} GTFS schedule`}
               </button>
             )}
+            {RT_IDS.includes(selected.id) && (
+              <button disabled={busy !== null} onClick={() => act("rt", () => apiPost(`/api/real/gtfs/realtime/ingest?feed=${encodeURIComponent(selected.id)}`))}
+                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-800 bg-emerald-950/60 px-2.5 py-1.5 text-[12px] font-medium text-emerald-100 transition hover:bg-emerald-900/50 disabled:opacity-40">
+                <Bus size={13} /> {busy === "rt" ? "Fetching live buses…" : "Ingest live bus positions"}
+              </button>
+            )}
+            <button disabled={busy !== null} onClick={() => act("realscn", () => apiPost(`/api/real/scenario?city=${encodeURIComponent(selected.id)}&scenario_type=traffic_surge&traffic_increase_pct=30&duration_hours=12`))}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-800 bg-amber-950/60 px-2.5 py-1.5 text-[12px] font-medium text-amber-100 transition hover:bg-amber-900/50 disabled:opacity-40">
+              <Gauge size={13} /> {busy === "realscn" ? "Estimating…" : "What-if: traffic +30% (real baselines)"}
+            </button>
+            <button disabled={busy !== null} onClick={() => act("realscn", () => apiPost(`/api/real/scenario?city=${encodeURIComponent(selected.id)}&scenario_type=road_closure&capacity_reduction_pct=80&duration_hours=12`))}
+              className="inline-flex items-center gap-1.5 rounded-md border border-amber-800 bg-amber-950/60 px-2.5 py-1.5 text-[12px] font-medium text-amber-100 transition hover:bg-amber-900/50 disabled:opacity-40">
+              <Gauge size={13} /> What-if: close busiest point's road
+            </button>
           </div>
           {msg && <p className="mx-4 mb-3 break-all rounded-md border border-[#26314a] bg-black/30 px-3 py-2 font-mono text-[11px] text-slate-300">{msg}</p>}
           <div className="px-4 pb-4">
@@ -235,6 +283,36 @@ export default function RealCitiesPage() {
               <p className="pt-3 text-[11px] text-slate-500">
                 Sources — weather/air: {snapshot.sources.weather_air} · ground air: {snapshot.sources.ground_air} · traffic: {snapshot.sources.traffic} · transit: {snapshot.sources.transit}
               </p>
+            )}
+            {hist && (
+              <div className="pt-3">
+                <PanelTitle title={`Real history — ${hist.city_name || selected.name} (last 30 days)`} sub="Open-Meteo archive (ERA5 + CAMS reanalysis, modelled grid) · source open-meteo-archive" />
+                {hist.available ? (
+                  <>
+                    <p className="pb-2 text-[12px] text-slate-300">
+                      {fmtInt(hist.stats?.hours)} hourly points · temperature avg {fmt(hist.stats?.temp_avg_c)}°C (min {fmt(hist.stats?.temp_min_c)}°C, max {fmt(hist.stats?.temp_max_c)}°C) · PM2.5 avg {fmt(hist.stats?.pm25_avg_ugm3)} µg/m³
+                      {hist.stats?.worst_aqi ? ` · worst AQI ${fmt(hist.stats.worst_aqi.aqi, 0)} at ${fmtTime(hist.stats.worst_aqi.time)}` : ""}
+                    </p>
+                    {(() => {
+                      const pts = (hist.points || []).filter((p: any) => p.aqi != null);
+                      if (!pts.length) return <p className="text-[12px] text-slate-400">No archived air-quality hours in this window yet.</p>;
+                      const W = 720, H = 150, maxA = Math.max(100, ...pts.map((p: any) => Math.min(p.aqi, 400)));
+                      const path = pts.map((p: any, i: number) =>
+                        `${(i / Math.max(1, pts.length - 1)) * W},${H - (Math.min(p.aqi, 400) / maxA) * (H - 12) - 4}`).join(" ");
+                      return (
+                        <svg viewBox={`0 0 ${W} ${H}`} className="w-full rounded-md border border-[#1e2638] bg-black/25" role="img" aria-label="Hourly AQI over the last 30 days">
+                          <polyline fill="none" stroke="#22d3ee" strokeWidth="1.6" points={path} />
+                          <text x="6" y="14" fill="#94a3b8" fontSize="11">hourly AQI (EPA, from PM2.5) — peak {fmt(maxA, 0)}</text>
+                          <text x="6" y={H - 6} fill="#64748b" fontSize="11">{fmtTime(pts[0].time)} → {fmtTime(pts[pts.length - 1].time)}</text>
+                        </svg>
+                      );
+                    })()}
+                    <p className="pt-2 text-[11px] text-slate-500">{hist.note}</p>
+                  </>
+                ) : (
+                  <p className="text-[12px] text-slate-400">{hist.reason || "No backfilled history yet — press “Backfill 30-day real history”."}</p>
+                )}
+              </div>
             )}
           </div>
         </Card>
