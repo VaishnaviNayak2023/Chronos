@@ -4,6 +4,8 @@
 
 ![stack](https://img.shields.io/badge/frontend-Next.js%2014%20·%20MapLibre%20·%20Recharts-blue) ![backend](https://img.shields.io/badge/backend-FastAPI%20·%20Python-green) ![db](https://img.shields.io/badge/database-Tiger%20Cloud%20·%20TimescaleDB-orange)
 
+> **🟢 Live now:** the app is deployed at **https://chronos-web-vahi.onrender.com** (backend API: https://chronos-backend-3sm6.onrender.com — try [`/api/status`](https://chronos-backend-3sm6.onrender.com/api/status)). It runs on Render's free tier, so after ~15 minutes idle the first visit can take ~30–60 seconds to wake up; everything else is the real Tiger Cloud data. Deployment details: [docs/DEPLOY.md](docs/DEPLOY.md).
+
 ## CHRONOS in plain words (no technical background needed)
 
 Think of CHRONOS as a **control room for a city** — one screen where you can look at a city, travel back in time, try out "what if" situations, and ask questions in normal English. Everything below is demonstrated live in the app; the technical sections further down explain how it is built.

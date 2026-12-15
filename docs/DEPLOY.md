@@ -1,5 +1,14 @@
 # Deploy CHRONOS to the cloud (Render) — step by step
 
+> **Status: deployed (2026-12-15).** Live at **https://chronos-web-vahi.onrender.com**
+> with backend https://chronos-backend-3sm6.onrender.com (services
+> `chronos-web` / `chronos-backend`, region Virginia, free plan, commit
+> `6ba3619`). Verified post-deploy: `/api/status` → `tiger_connected: true`,
+> CORS allows the web origin, the frontend bundle is baked with the backend
+> URL, and public AI ask answers via `direct-postgres-readonly` (MCP sidecar
+> isn't in the container; the label says so honestly). The steps below are
+> the reproducible runbook for recreating/moving this deployment.
+
 This takes about 10 minutes, most of it waiting for the first build. You need:
 a free [Render](https://render.com) account and this repository pushed to GitHub
 (it already is: `main`). Nothing to install locally.
