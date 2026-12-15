@@ -55,7 +55,7 @@ def build_graph(roads_payload: dict) -> dict:
         htype = way.get("highway_type") or "residential"
         cap = _CAPACITY.get(htype, 1000)
         ff = _FREEFLOW_KMH.get(htype, 30)
-        wname = way.get("name") or htype
+        wname = way.get("name") or f"unnamed {htype}"
         keys = [_node_key(p[0], p[1]) for p in pts]
         endpoints.add(keys[0])
         endpoints.add(keys[-1])
@@ -70,6 +70,7 @@ def build_graph(roads_payload: dict) -> dict:
             if length_m < 1:
                 continue
             edges.append({"id": len(edges), "u": u, "v": v, "way": wi, "way_name": wname,
+                          "named": bool(way.get("name")),
                           "highway_type": htype, "length_km": length_m / 1000.0,
                           "capacity": cap, "freeflow_kmh": ff})
     # adjacency (undirected: OSM ways here are two-way centreline geometry)
@@ -120,7 +121,7 @@ def stitch_graph(graph, max_endpoint_m=60.0, max_any_m=30.0):
             continue
         parent[ru] = rv
         graph["edges"].append({
-            "id": len(graph["edges"]), "u": u, "v": v, "way": -1,
+            "id": len(graph["edges"]), "u": u, "v": v, "way": -1, "named": False,
             "way_name": "junction connector", "highway_type": "connector",
             "length_km": max(d_m / 1000.0, 0.005), "capacity": 3000, "freeflow_kmh": 30})
         added += 1
@@ -361,10 +362,11 @@ def run_network_scenario(snapshot: dict, roads_payload: dict,
                 raise ValueError(f"no road matching '{road_name}' in graph; named roads sample: {names}")
             closed_ways = set(hits)
         else:
-            # busiest named way by vehicle-hours of delay in baseline
+            # busiest NAMED way by vehicle-hours of delay in baseline
+            # (unnamed segments are never auto-close candidates)
             delay_by_way: dict[int, float] = {}
             for e, f in zip(graph["edges"], base_flows):
-                if f <= 0:
+                if f <= 0 or not e.get("named"):
                     continue
                 delay_by_way[e["way"]] = delay_by_way.get(e["way"], 0.0) + f * (_bpr_time_h(e, f) - e["length_km"] / max(e["freeflow_kmh"], 1))
             if delay_by_way:

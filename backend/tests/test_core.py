@@ -337,6 +337,12 @@ def test_network_scenario_surge_and_closure_reroute():
         raise AssertionError("expected ValueError for unknown road")
     except ValueError:
         pass
+    # auto-close must pick a NAMED road, never an unnamed segment
+    roads2 = {"roads": roads["roads"] + [
+        {"name": None, "highway_type": "tertiary",
+         "points": [[22.7150, 75.8575], [22.7150, 75.8625]]}]}
+    out3 = run_network_scenario(snap, roads2, scenario_type="road_closure")
+    assert out3["parameters"]["closed_road"] and not out3["parameters"]["closed_road"].startswith("unnamed")
 
 # ---------------------------------------------------------------- purpleair (env-gated)
 def test_purpleair_parser_and_no_key(monkeypatch):
