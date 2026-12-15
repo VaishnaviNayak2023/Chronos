@@ -28,6 +28,9 @@ from services.gtfs import (parse_gtfs_zip, expand_schedule, ingest_rows,
 from services.history import backfill_history, read_history
 from services.gtfs_rt import RT_FEEDS, ingest_realtime
 from services.real_scenario import estimate_real_whatif
+from services.traffic_recorder import record_city_traffic, read_traffic_history
+from services.road_network import run_network_scenario
+from services.purpleair import purpleair_nearby
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("chronos")
@@ -258,6 +261,75 @@ def real_scenario(city: str = Query(...), scenario_type: str = Query("traffic_su
         return JSONResponse(status_code=400, content={"detail": str(e)})
     except Exception as e:
         return JSONResponse(status_code=502, content={"detail": f"snapshot fetch failed: {e}"})
+
+@app.post("/api/real/traffic/record")
+def real_traffic_record(city: str = Query(...)):
+    """Record one measured TomTom flow sample set for a city (history accrual)."""
+    try:
+        return _jsonable(record_city_traffic(store, city))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"detail": f"traffic recording failed: {e}"})
+
+@app.get("/api/real/traffic/history")
+def real_traffic_history(city: str = Query(...), days: int = Query(7)):
+    """Hourly recorded-speed series for a city (accrued, not archived)."""
+    return _jsonable(read_traffic_history(store, city, days))
+
+@app.post("/api/real/network-scenario")
+def real_network_scenario(city: str = Query(...), scenario_type: str = Query("traffic_surge"),
+                          road_name: str | None = Query(None),
+                          traffic_increase_pct: float = Query(30),
+                          radius: int = Query(3000)):
+    """Graph-assignment what-if over real OSM geometry (see road_network)."""
+    try:
+        snap = fetch_snapshot(city_id=city)
+        try:
+            clat, clng = _resolve_center(city, None, None)
+        except ValueError:
+            pts = snap.get("neighborhoods") or []
+            if not pts:
+                raise
+            clat = sum(z["lat"] for z in pts) / len(pts)
+            clng = sum(z["lng"] for z in pts) / len(pts)
+        # radius must cover every snapshot zone, else distant zones snap to
+        # the graph edge and the model silently represents the wrong places
+        import math as _math
+        far_m = 0.0
+        for z in snap.get("neighborhoods") or []:
+            dp = _math.radians(z["lat"] - clat)
+            dl = _math.radians(z["lng"] - clng)
+            h = _math.sin(dp / 2) ** 2 + _math.cos(_math.radians(clat)) * _math.cos(_math.radians(z["lat"])) * _math.sin(dl / 2) ** 2
+            far_m = max(far_m, 12742000.0 * _math.asin(min(1.0, _math.sqrt(h))))
+        eff_radius = int(max(radius, min(far_m + 2000, 20000)))
+        roads = fetch_osm_roads(clat, clng, eff_radius, 30000, major_only=True)
+        out = run_network_scenario(
+            snap, roads, scenario_type=scenario_type, road_name=road_name,
+            traffic_increase_pct=traffic_increase_pct)
+        out["roads_radius_m"] = eff_radius
+        out["roads_cached"] = roads.get("cached")
+        return _jsonable(out)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"detail": f"network scenario failed: {e}"})
+
+@app.get("/api/real/purpleair")
+def real_purpleair(city: str | None = Query(None), lat: float | None = Query(None),
+                   lng: float | None = Query(None), radius_km: float = Query(25)):
+    """Community PurpleAir sensors near a place (needs PURPLEAIR_API_KEY)."""
+    try:
+        try:
+            clat, clng = _resolve_center(city, lat, lng)
+        except ValueError:
+            from services.realdata import _stations_center
+            clat, clng = _stations_center(city, lat, lng)
+            if clat is None:
+                raise
+        return _jsonable(purpleair_nearby(clat, clng, radius_km))
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
 
 # ---------------------------------------------------------------- status
 @app.get("/api/health")
@@ -556,9 +628,31 @@ async def _real_ingest_loop():
                 log.warning("real ingest loop failed for %s: %s", cid, e)
         await asyncio.sleep(interval)
 
+async def _traffic_record_loop():
+    """Accrue real traffic history: record curated cities' TomTom flow every
+    TRAFFIC_RECORD_INTERVAL_MIN minutes (default 60, 0 disables). No-ops
+    unless Tiger mode + a TomTom key are present (quota: ~6 pts x 5 cities x
+    24/day at hourly cadence)."""
+    interval_min = int(os.environ.get("TRAFFIC_RECORD_INTERVAL_MIN", "60") or 60)
+    if interval_min <= 0:
+        return
+    ids = [s.strip() for s in os.environ.get(
+        "TRAFFIC_RECORD_CITIES", ",".join(sorted(CITIES))).split(",") if s.strip()]
+    await asyncio.sleep(45)
+    while True:
+        if getattr(store, "mode", "") == "tiger-cloud-postgres" and os.environ.get("TOMTOM_API_KEY"):
+            for cid in ids:
+                try:
+                    res = await asyncio.to_thread(record_city_traffic, store, cid)
+                    log.info("traffic recorder %s: +%s samples @ %s", cid, res["inserted"], res["sample_time"])
+                except Exception as e:
+                    log.warning("traffic recorder failed for %s: %s", cid, e)
+        await asyncio.sleep(interval_min * 60)
+
 @app.on_event("startup")
 async def _startup():
     asyncio.create_task(_live_loop())
     asyncio.create_task(_real_ingest_loop())
+    asyncio.create_task(_traffic_record_loop())
     log.info("CHRONOS backend ready · mode=%s · sim_time=%s · rows=%s",
              store.mode, store.now.isoformat(), store.counts())

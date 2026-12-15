@@ -296,3 +296,73 @@ def test_real_history_intent_and_local_unavailable():
     assert plan["intent"] == "real_history"
     ev, _rows = _evidence("real_history", STORE)
     assert ev["available"] is False and "Tiger" in ev["reason"]
+
+# ---------------------------------------------------------------- road-network assignment
+def test_network_scenario_surge_and_closure_reroute():
+    from services.road_network import build_graph, run_network_scenario
+    # 2x2 street grid: Main St (E-W) + Cross St (N-S), junctions shared
+    roads = {"roads": [
+        {"name": "Main St", "highway_type": "primary",
+         "points": [[22.7200, 75.8550], [22.7200, 75.8600], [22.7200, 75.8650]]},
+        {"name": "Cross St", "highway_type": "secondary",
+         "points": [[22.7150, 75.8600], [22.7200, 75.8600], [22.7250, 75.8600]]},
+        {"name": "Back St", "highway_type": "secondary",
+         "points": [[22.7150, 75.8550], [22.7150, 75.8600], [22.7150, 75.8650]]},
+        {"name": "Front St", "highway_type": "secondary",
+         "points": [[22.7250, 75.8550], [22.7250, 75.8600], [22.7250, 75.8650]]},
+        {"name": "West Link", "highway_type": "tertiary",
+         "points": [[22.7150, 75.8550], [22.7200, 75.8550], [22.7250, 75.8550]]},
+        {"name": "East Link", "highway_type": "tertiary",
+         "points": [[22.7150, 75.8650], [22.7200, 75.8650], [22.7250, 75.8650]]},
+    ]}
+    g = build_graph(roads)
+    assert len(g["edges"]) >= 8 and len(g["nodes"]) >= 6
+    snap = {"city": "indore", "city_name": "Indore",
+            "neighborhoods": [
+                {"name": "West", "lat": 22.7200, "lng": 75.8550},
+                {"name": "East", "lat": 22.7200, "lng": 75.8650},
+                {"name": "South", "lat": 22.7150, "lng": 75.8600},
+                {"name": "North", "lat": 22.7250, "lng": 75.8600}],
+            "traffic_summary": {"mean_current_speed_kmh": 24.0, "mean_free_flow_speed_kmh": 40.0}}
+    out = run_network_scenario(snap, roads, scenario_type="traffic_surge", traffic_increase_pct=50)
+    assert out["baseline"]["vehicle_hours"] > 0
+    assert out["scenario"]["vehicle_hours"] > out["baseline"]["vehicle_hours"]
+    out2 = run_network_scenario(snap, roads, scenario_type="road_closure", road_name="Main St")
+    assert out2["parameters"]["closed_road"] == "Main St"
+    rows = {r["road"]: r for r in out2["top_affected_roads"]}
+    assert rows["Main St"]["flow_after"] == 0
+    assert any(r["flow_after"] > r["flow_before"] for r in rows.values() if r["road"] != "Main St")
+    try:
+        run_network_scenario(snap, roads, scenario_type="road_closure", road_name="Nowhere Rd")
+        raise AssertionError("expected ValueError for unknown road")
+    except ValueError:
+        pass
+
+# ---------------------------------------------------------------- purpleair (env-gated)
+def test_purpleair_parser_and_no_key(monkeypatch):
+    from services.purpleair import parse_sensors, purpleair_nearby
+    payload = {"data": [
+        {"sensor_index": 1, "name": "near", "latitude": 22.7210, "longitude": 75.8560,
+         "pm2.5_atm": 42.0, "temperature": 25, "humidity": 40, "last_seen": "2026-12-15T00:00:00Z"},
+        {"sensor_index": 2, "name": "far", "latitude": 23.5, "longitude": 76.5, "pm2.5": 9.0},
+        {"sensor_index": 3, "name": "broken"},
+    ]}
+    out = parse_sensors(payload, 22.72, 75.856, 25)
+    assert out["available"] is True and out["sensors_found"] == 1
+    assert out["mean_pm25_ugm3"] == 42.0
+    monkeypatch.delenv("PURPLEAIR_API_KEY", raising=False)
+    out2 = purpleair_nearby(22.72, 75.856, 25)
+    assert out2["available"] is False and "PURPLEAIR_API_KEY" in out2["reason"]
+
+# ---------------------------------------------------------------- traffic recorder rows
+def test_traffic_recorder_rows_skip_unmeasured():
+    from services.traffic_recorder import build_sample_rows
+    snap = {"city": "indore", "fetched_at": "2026-12-15T05:00:00Z",
+            "neighborhoods": [
+                {"name": "A", "lat": 1.0, "lng": 2.0,
+                 "traffic": {"current_speed_kmh": 20.0, "free_flow_speed_kmh": 40.0,
+                             "travel_time_ratio": 2.0, "road_closure": False}},
+                {"name": "B", "lat": 3.0, "lng": 4.0, "traffic": None}]}
+    rows = build_sample_rows(snap)
+    assert len(rows) == 1 and rows[0]["point_name"] == "A"
+    assert rows[0]["travel_time_ratio"] == 2.0

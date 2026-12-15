@@ -382,7 +382,8 @@ def _simplify_points(pts: list, max_pts: int = 14) -> list:
 
 _ROADS_CACHE: dict[tuple, tuple[float, dict]] = {}
 
-def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 150) -> dict:
+def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 150,
+                    major_only: bool = False) -> dict:
     """Real road geometry around a point from OpenStreetMap (Overpass API).
 
     Public Overpass instances are slow/flaky (429/504 under load), so this
@@ -390,17 +391,29 @@ def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 1
     instance; successful results are cached for 1h per center/radius.
     """
     radius_m = max(200, min(int(radius_m or 3000), 20000))
-    limit = max(1, min(int(limit or 150), 500))
-    key = (round(float(lat), 3), round(float(lng), 3), radius_m, limit)
+    limit = max(1, min(int(limit or 150), 30000))
+    key = (round(float(lat), 3), round(float(lng), 3), radius_m, limit, major_only)
     now = time.time()
     with _CACHE_LOCK:
         hit = _ROADS_CACHE.get(key)
         if hit and hit[0] > now:
             return {**hit[1], "cached": True}
-    query = (f'[out:json][timeout:60];way["highway"](around:{radius_m},{lat},{lng});out geom 400;')
-    hosts = ["https://overpass-api.de/api/interpreter",
-             "https://overpass.openstreetmap.fr/api/interpreter",
-             "https://overpass-api.de/api/interpreter"]
+    if major_only:
+        # Arterial classes only, full geometry (no simplification: interior
+        # junction points are connectivity for the assignment graph).
+        q = ('[out:json][timeout:120];way["highway"~"^(motorway|motorway_link|trunk|trunk_link|'
+             'primary|primary_link|secondary|secondary_link|tertiary|tertiary_link)$"]'
+             f'(around:{radius_m},{lat},{lng});out geom {limit};')
+    else:
+        q = (f'[out:json][timeout:60];way["highway"](around:{radius_m},{lat},{lng});'
+             f'out geom {max(400, min(limit, 3000))};')
+    query = q
+    hosts = (["https://overpass.openstreetmap.fr/api/interpreter",
+              "https://overpass-api.de/api/interpreter",
+              "https://overpass.openstreetmap.fr/api/interpreter"] if major_only else
+             ["https://overpass-api.de/api/interpreter",
+              "https://overpass.openstreetmap.fr/api/interpreter",
+              "https://overpass-api.de/api/interpreter"])
     last_err = None
     payload = None
     for attempt, url in enumerate(hosts):
@@ -423,13 +436,15 @@ def fetch_osm_roads(lat: float, lng: float, radius_m: int = 3000, limit: int = 1
         geom = el.get("geometry") or []
         if len(geom) < 2:
             continue
-        pts = _simplify_points([[round(g["lat"], 6), round(g["lon"], 6)] for g in geom])
+        pts = _simplify_points([[round(g["lat"], 6), round(g["lon"], 6)] for g in geom],
+                                max_pts=100000 if major_only else 14)
         tags = el.get("tags", {}) or {}
         roads.append({"name": tags.get("name"), "highway_type": tags.get("highway"),
                       "points": pts})
     roads.sort(key=lambda r: (r["name"] is None, -len(r["points"])))
     result = {"source": "openstreetmap-overpass", "center": {"lat": lat, "lng": lng},
-              "radius_m": radius_m, "count": len(roads), "roads": roads[:limit], "cached": False}
+              "radius_m": radius_m, "count": len(roads), "roads": roads[:limit],
+              "major_only": major_only, "cached": False}
     with _CACHE_LOCK:
         _ROADS_CACHE[key] = (now + 3600, result)
     return result

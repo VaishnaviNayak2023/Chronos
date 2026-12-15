@@ -77,6 +77,17 @@ export default function RealCitiesPage() {
     if (kind === "history") return `Real history backfilled: +${fmtInt(r.inserted_weather)} weather, +${fmtInt(r.inserted_air)} air hourly rows (${r.requested_window?.start} → ${r.requested_window?.end}, covered ${r.covered_hours?.weather ?? "—"}h weather / ${r.covered_hours?.air ?? "—"}h air, source ${r.source})`;
     if (kind === "histchart") return r.available ? `History chart loaded: ${fmtInt(r.stats?.hours)} hourly points · temp avg ${fmt(r.stats?.temp_avg_c)}°C · PM2.5 avg ${fmt(r.stats?.pm25_avg_ugm3)} µg/m³${r.stats?.worst_aqi ? ` · worst AQI ${fmt(r.stats.worst_aqi.aqi, 0)}` : ""}` : `No backfilled history yet for this place (${r.reason || "run Backfill first"})`;
     if (kind === "realscn") return `Real-city what-if (${r.scenario_type}${r.parameters?.closed_point ? ` — closed point: ${r.parameters.closed_point}` : ""}): congestion ${fmt(r.summary?.avg_congestion, 2)} → ${fmt(r.summary?.avg_congestion_scenario, 2)} (Δ ${fmt(r.summary?.avg_congestion_delta, 2)}), speed ${fmt(r.summary?.avg_speed_kmh, 0)} → ${fmt(r.summary?.avg_speed_scenario_kmh, 0)} km/h, AQI ${fmt(r.summary?.avg_aqi, 0)} → ${fmt(r.summary?.avg_aqi_scenario, 0)} over ${r.parameters?.duration_hours ?? "—"}h · first-order estimate from measured baselines (see assumptions)`;
+    if (kind === "trecord") return `Recorded measured TomTom flow for ${r.city_name || r.city}: ${r.points} points (+${r.inserted} new rows) at ${fmtTime(r.sample_time)} UTC · ${r.note || ""}`;
+    if (kind === "thistory") return r.available ? `Recorded traffic history: ${r.stats?.hours} hourly mean(s) since ${fmtTime(r.stats?.first_hour)} · avg speed ${fmt(r.stats?.avg_speed_kmh, 1)} km/h · ${r.note || ""}` : `No recorded traffic samples for this city yet — press “Record traffic now”, then check back after the next hourly recording (history accrues forward; no free archive exists).`;
+    if (kind === "netscn") {
+      const top = (r.top_affected_roads || []).slice(0, 3).map((x: any) =>
+        `${x.road} ${fmt(x.speed_before_kmh, 0)}→${fmt(x.speed_after_kmh, 0)} km/h`).join(" · ");
+      return `Road-network what-if (${r.scenario_type}${r.parameters?.closed_road ? ` — closed: ${r.parameters.closed_road}` : ""}${r.scenario_type !== "road_closure" ? ` — demand +${r.parameters?.traffic_increase_pct ?? "—"}%` : ""}): graph ${fmtInt(r.graph?.ways)} OSM ways / ${fmtInt(r.graph?.edges)} links, ${r.graph?.zones} zones on the connected network${r.graph?.zones_dropped?.length ? ` (${r.graph.zones_dropped.length} zone(s) outside it, listed in the panel)` : ""} · vehicle-hours ${fmt(r.baseline?.vehicle_hours, 0)} → ${fmt(r.scenario?.vehicle_hours, 0)} h (Δ ${fmt(r.summary?.vehicle_hours_delta_pct, 1)}%), mean speed ${fmt(r.baseline?.mean_speed_kmh, 1)} → ${fmt(r.scenario?.mean_speed_kmh, 1)} km/h · top affected: ${top || "—"} · ${r.label || ""} Assumptions: ${r.assumptions || ""}`;
+    }
+    if (kind === "purpleair") {
+      if (!r.available) return `PurpleAir unavailable: ${r.reason}`;
+      return `PurpleAir community sensors within ${r.radius_km ?? "—"} km: ${r.sensors_found} found${r.mean_pm25_ugm3 != null ? ` · mean PM2.5 ${fmt(r.mean_pm25_ugm3, 1)} µg/m³${r.sensors?.[0] ? ` · nearest: ${r.sensors[0].name || "sensor"} (${r.sensors[0].distance_km} km, PM2.5 ${fmt(r.sensors[0].pm25_ugm3, 1)} µg/m³)` : ""}` : " · none reporting PM2.5 right now"} · ${r.note || ""}`;
+    }
     if (kind === "stations") {
       if (!r.available) return `Ground stations unavailable: ${r.reason}`;
       return `OpenAQ ground stations (${r.count}): ${(r.stations || []).slice(0, 5).map((s: any) => {
@@ -116,7 +127,8 @@ export default function RealCitiesPage() {
   }
 
   const GTFS_IDS = ["bengaluru", "delhi", "mumbai", "hyderabad", "chennai", "pune", "kolkata", "ahmedabad", "kochi", "jaipur", "lucknow"];
-  const RT_IDS = ["delhi", "bengaluru", "mumbai", "pune", "ahmedabad"];
+  // city id -> GTFS-Realtime feed id (Hyderabad buses publish under the TGSRTC statewide feed)
+  const RT_FEED_FOR: Record<string, string> = { delhi: "delhi", bengaluru: "bengaluru", mumbai: "mumbai", pune: "pune", ahmedabad: "ahmedabad", hyderabad: "tgsrtc" };
 
   const points: any[] = snapshot?.neighborhoods || [];
 
@@ -140,7 +152,7 @@ export default function RealCitiesPage() {
           : snapshot
             ? <Badge tone="amber">traffic: needs TOMTOM_API_KEY</Badge>
             : <Badge tone="slate">traffic: TomTom when configured</Badge>}
-        <Badge tone="slate">transit: GTFS per city · bundled BMTC Bengaluru</Badge>
+        <Badge tone="slate">transit: GTFS schedules in 11 cities · live buses in 6 metros + statewide feeds</Badge>
       </div>
 
       <Card>
@@ -216,8 +228,8 @@ export default function RealCitiesPage() {
                 <Bus size={13} /> {busy === "gtfs" ? "Ingesting GTFS…" : `Ingest ${selected.name} GTFS schedule`}
               </button>
             )}
-            {RT_IDS.includes(selected.id) && (
-              <button disabled={busy !== null} onClick={() => act("rt", () => apiPost(`/api/real/gtfs/realtime/ingest?feed=${encodeURIComponent(selected.id)}`))}
+            {RT_FEED_FOR[selected.id] && (
+              <button disabled={busy !== null} onClick={() => act("rt", () => apiPost(`/api/real/gtfs/realtime/ingest?feed=${encodeURIComponent(RT_FEED_FOR[selected.id])}`))}
                 className="inline-flex items-center gap-1.5 rounded-md border border-emerald-800 bg-emerald-950/60 px-2.5 py-1.5 text-[12px] font-medium text-emerald-100 transition hover:bg-emerald-900/50 disabled:opacity-40">
                 <Bus size={13} /> {busy === "rt" ? "Fetching live buses…" : "Ingest live bus positions"}
               </button>
@@ -229,6 +241,26 @@ export default function RealCitiesPage() {
             <button disabled={busy !== null} onClick={() => act("realscn", () => apiPost(`/api/real/scenario?city=${encodeURIComponent(selected.id)}&scenario_type=road_closure&capacity_reduction_pct=80&duration_hours=12`))}
               className="inline-flex items-center gap-1.5 rounded-md border border-amber-800 bg-amber-950/60 px-2.5 py-1.5 text-[12px] font-medium text-amber-100 transition hover:bg-amber-900/50 disabled:opacity-40">
               <Gauge size={13} /> What-if: close busiest point's road
+            </button>
+            <button disabled={busy !== null} onClick={() => act("trecord", () => apiPost(`/api/real/traffic/record?city=${encodeURIComponent(selected.id)}`))}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#26314a] bg-[#0b0f1a] px-2.5 py-1.5 text-[12px] text-slate-200 transition hover:border-cyan-800 disabled:opacity-40">
+              <Gauge size={13} /> {busy === "trecord" ? "Recording…" : "Record traffic now"}
+            </button>
+            <button disabled={busy !== null} onClick={() => act("thistory", () => apiGet(`/api/real/traffic/history?city=${encodeURIComponent(selected.id)}&days=7`))}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#26314a] bg-[#0b0f1a] px-2.5 py-1.5 text-[12px] text-slate-200 transition hover:border-cyan-800 disabled:opacity-40">
+              <Gauge size={13} /> Recorded traffic history
+            </button>
+            <button disabled={busy !== null} onClick={() => act("purpleair", () => apiGet(`/api/real/purpleair?city=${encodeURIComponent(selected.id)}&radius_km=25`))}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#26314a] bg-[#0b0f1a] px-2.5 py-1.5 text-[12px] text-slate-200 transition hover:border-cyan-800 disabled:opacity-40">
+              <Wind size={13} /> {busy === "purpleair" ? "Checking sensors…" : "PurpleAir sensors nearby"}
+            </button>
+            <button disabled={busy !== null} onClick={() => act("netscn", () => apiPost(`/api/real/network-scenario?city=${encodeURIComponent(selected.id)}&scenario_type=traffic_surge&traffic_increase_pct=30`))}
+              className="inline-flex items-center gap-1.5 rounded-md border border-sky-800 bg-sky-950/60 px-2.5 py-1.5 text-[12px] font-medium text-sky-100 transition hover:bg-sky-900/50 disabled:opacity-40">
+              <Navigation size={13} /> {busy === "netscn" ? "Running network model (~1 min for big cities)…" : "Network model: traffic +30% on real roads"}
+            </button>
+            <button disabled={busy !== null} onClick={() => act("netscn", () => apiPost(`/api/real/network-scenario?city=${encodeURIComponent(selected.id)}&scenario_type=road_closure`))}
+              className="inline-flex items-center gap-1.5 rounded-md border border-sky-800 bg-sky-950/60 px-2.5 py-1.5 text-[12px] font-medium text-sky-100 transition hover:bg-sky-900/50 disabled:opacity-40">
+              <Navigation size={13} /> Network model: close busiest road (reroutes)
             </button>
           </div>
           {msg && <p className="mx-4 mb-3 break-all rounded-md border border-[#26314a] bg-black/30 px-3 py-2 font-mono text-[11px] text-slate-300">{msg}</p>}

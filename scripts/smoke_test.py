@@ -65,6 +65,15 @@ def main() -> int:
         assert d is not None and d > 0, f"expected positive congestion delta, got {r['summary']}"
         return f"delta={d} points={r['points_reporting']}"
     check("real what-if surge (bengaluru)", _scenario_check)
+    def _purpleair_check():
+        r = jget("/api/real/purpleair?city=bengaluru&radius_km=25", 120)
+        assert "available" in r, f"unexpected shape: {r}"
+        return f"available={r['available']} sensors={r.get('sensors_found')}"
+    check("purpleair adapter (env-gated)", _purpleair_check)
+    def _traffic_history_check():
+        r = jget("/api/real/traffic/history?city=bengaluru&days=7", 120)
+        return f"available={r.get('available')} hours={r.get('stats', {}).get('hours')}"
+    check("recorded traffic history endpoint", _traffic_history_check)
     check("AI ask", lambda: f"source={post_json(B + '/api/ai/ask', {'question': 'Which neighborhood has the highest congestion right now?'})[1]['execution_source']}")
     check("frontend /overview", lambda: f"HTTP {get(W + '/overview', 30)[0]}")
     check("frontend /real-cities", lambda: f"HTTP {get(W + '/real-cities', 30)[0]}")

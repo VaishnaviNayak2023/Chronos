@@ -376,9 +376,16 @@ class PostgresStore(LocalStore):
             raise
         self.conn = psycopg.connect(self.database_url, connect_timeout=8)
         cur = self.conn.cursor()
+        # Skip schema DDL when the schema already exists: replaying CREATE
+        # INDEX / hypertable DDL on every boot convoys behind any long
+        # transaction from a concurrent instance and can wedge startup
+        # indefinitely (observed live). Fresh databases still get full DDL.
+        cur.execute("SELECT to_regclass('public.traffic_metrics')")
+        schema_exists = cur.fetchone()[0] is not None
+        self.conn.commit()
         base = os.path.join(os.path.dirname(__file__), "..", "..", "database", "migrations", "001_init.sql")
         base = os.path.normpath(base)
-        if os.path.exists(base):
+        if not schema_exists and os.path.exists(base):
             with open(base, encoding="utf-8") as f:
                 cur.execute(f.read())
             self.conn.commit()  # hypertables must be created in a later transaction (Timescale 2.32/PG18)

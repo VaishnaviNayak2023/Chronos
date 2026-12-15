@@ -32,6 +32,18 @@ RT_FEEDS = {
              "url": "https://maps.reclaim.city/pune/rt/vehicle_positions.pb"},
     "ahmedabad": {"name": "Ahmedabad AMTS/JANMARG — live vehicle positions (feed id: amts)",
                   "url": "https://maps.reclaim.city/amts/rt/vehicle_positions.pb"},
+    "tgsrtc": {"name": "TGSRTC Telangana statewide (incl. Hyderabad) — live vehicle positions",
+               "url": "https://maps.reclaim.city/tgsrtc/rt/vehicle_positions.pb"},
+    "apsrtc": {"name": "APSRTC Andhra Pradesh statewide — live vehicle positions",
+               "url": "https://maps.reclaim.city/apsrtc/rt/vehicle_positions.pb"},
+    "osrtc": {"name": "OSRTC Odisha statewide — live vehicle positions",
+              "url": "https://maps.reclaim.city/osrtc/rt/vehicle_positions.pb"},
+    "haryana": {"name": "Haryana Roadways statewide — live vehicle positions",
+                "url": "https://maps.reclaim.city/hr/rt/vehicle_positions.pb"},
+    "gurugram": {"name": "Gurugram GMCBL — live vehicle positions",
+                 "url": "https://maps.reclaim.city/gurugram/rt/vehicle_positions.pb"},
+    "tricity": {"name": "Chandigarh tricity CTU (Chandigarh/Mohali/Panchkula) — live vehicle positions",
+                "url": "https://maps.reclaim.city/tricity/rt/vehicle_positions.pb"},
 }
 
 
